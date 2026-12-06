@@ -299,6 +299,7 @@ struct TestResolver {
     sockaddr_in endpoint{};
     std::atomic_bool answering;
     std::atomic_bool truncate{};
+    std::atomic<ULONG> lastPeer{};
     std::atomic_bool done{};
     std::thread server;
     explicit TestResolver(bool answers) : answering(answers) {
@@ -319,6 +320,7 @@ struct TestResolver {
                 const int received = recvfrom(udp.value, request.data(), static_cast<int>(request.size()), 0,
                                               reinterpret_cast<sockaddr*>(&peer), &peerSize);
                 if (received <= 0) continue;
+                lastPeer = peer.sin_addr.s_addr;
                 request.resize(received);
                 request[2] = static_cast<char>(static_cast<unsigned char>(request[2]) | 0x80 | (truncate ? 0x02 : 0));
                 sendto(udp.value, request.data(), received, 0, reinterpret_cast<sockaddr*>(&peer), peerSize);
@@ -351,7 +353,7 @@ int tunnelCapacityTest(const std::vector<char>& query) {
     if (WSAStartup(MAKEWORD(2, 2), &winsock)) return 90;
     struct Cleanup { ~Cleanup() { WSACleanup(); } } cleanup;
     TestResolver direct(true);
-    Routes routes{address(L"127.0.0.1", 0), {direct.endpoint}, address(L"127.0.0.1", 0), direct.endpoint};
+    Routes routes{{{address(L"127.0.0.1", 0), direct.endpoint}}, address(L"127.0.0.1", 0), direct.endpoint};
     DirectResolvers state;
     std::vector<std::unique_ptr<ExchangeLimit::Lease>> held;
     for (unsigned i = 0; i < kMaxTunnelExchanges; ++i) {
@@ -405,17 +407,19 @@ int failoverTest(const std::vector<char>& query) {
     TestResolver secondary(true);
     if (!primary.endpoint.sin_port || !secondary.endpoint.sin_port) return 81;
     DirectResolvers state(std::chrono::milliseconds(600));
-    const std::vector<sockaddr_in> resolvers{primary.endpoint, secondary.endpoint};
+    const auto loopback = address(L"127.0.0.1", 0);
+    const std::vector<DirectRoute> resolvers{{loopback, primary.endpoint}, {address(L"127.0.0.2", 0), secondary.endpoint}};
     const auto exchange = [&](size_t& answeredBy) {
         const auto started = std::chrono::steady_clock::now();
-        const auto response = directExchange(query, address(L"127.0.0.1", 0), resolvers, state,
+        const auto response = directExchange(query, resolvers, state,
                                              [](auto&&... arguments) { return udpExchange(arguments...); }, upstreamDeadline(),
                                              &answeredBy);
         return response ? millisecondsSince(started) : -1LL;
     };
     size_t answeredBy = 9;
     const long long first = exchange(answeredBy);
-    if (first < 1000 || first > 2500 || answeredBy != 1) return 82;
+    if (first < 1000 || first > 2500 || answeredBy != 1 ||
+        secondary.lastPeer != resolvers[1].source.sin_addr.s_addr) return 82;
     const long long preferred = exchange(answeredBy);
     if (preferred < 0 || preferred > 500 || answeredBy != 1) return 83;
     // The primary recovers while queries keep arriving faster than the window: it is used again within it.
@@ -434,8 +438,7 @@ int failoverTest(const std::vector<char>& query) {
     truncating.truncate = true;
     SilentTcp truncatingTcp(truncating.endpoint);
     Routes routes{};
-    routes.directSource = address(L"127.0.0.1", 0);
-    routes.directDns = {silentA.endpoint, silentB.endpoint, truncating.endpoint};
+    routes.direct = {{loopback, silentA.endpoint}, {loopback, silentB.endpoint}, {loopback, truncating.endpoint}};
     DirectResolvers fresh;
     bool completed = false;
     size_t resolverIndex = 0;
@@ -445,7 +448,7 @@ int failoverTest(const std::vector<char>& query) {
     if (!truncated || completed || resolverIndex != 2 || udpRoute > kDirectBudgetMilliseconds + 400) return 86;
     // A TCP query to resolvers that never answer over TCP or UDP: one deadline for both transports.
     SilentTcp tcpA(silentA.endpoint), tcpB(silentB.endpoint);
-    routes.directDns = {silentA.endpoint, silentB.endpoint};
+    routes.direct = {{loopback, silentA.endpoint}, {loopback, silentB.endpoint}};
     started = std::chrono::steady_clock::now();
     const auto none = exchangeTcpRoute(query, false, routes, fresh);
     const long long tcpRoute = millisecondsSince(started);
@@ -454,11 +457,12 @@ int failoverTest(const std::vector<char>& query) {
     // shares what is left between them, so the second still answers within the deadline.
     TestResolver udpOnly(true);
     SilentTcp udpOnlyTcp(udpOnly.endpoint);
-    routes.directDns = {silentA.endpoint, udpOnly.endpoint};
+    routes.direct = {{loopback, silentA.endpoint}, {resolvers[1].source, udpOnly.endpoint}};
     DirectResolvers fallbackState;
     started = std::chrono::steady_clock::now();
     const auto fallback = exchangeTcpRoute(query, false, routes, fallbackState);
-    if (!fallback || millisecondsSince(started) > kDirectBudgetMilliseconds + 400) return 89;
+    if (!fallback || millisecondsSince(started) > kDirectBudgetMilliseconds + 400 ||
+        udpOnly.lastPeer != resolvers[1].source.sin_addr.s_addr) return 89;
     return 0;
 }
 
@@ -680,15 +684,22 @@ int selfTest() {
     if (const int pending = pendingImageTest()) return pending;
     if (const int logging = blockedHintLogTest()) return logging;
     // A resolver list is one to three distinct IPv4 addresses, or the input is rejected whole.
-    if (resolverList(L"192.0.2.1,198.51.100.2").size() != 2 || resolverList(L"192.0.2.1").size() != 1) return 86;
+    if (directRoutes(L"127.0.0.1", L"192.0.2.1,198.51.100.2").size() != 2 || directRoutes(L"127.0.0.1", L"192.0.2.1").size() != 1) return 86;
     for (const wchar_t* malformed : {L"", L"192.0.2.1,", L",192.0.2.1", L"192.0.2.1,192.0.2.1", L"192.0.2.1;192.0.2.2",
                                      L"192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4", L"999.0.2.1", L"192.0.2.1, 192.0.2.2"}) {
         try {
-            resolverList(malformed);
+            directRoutes(L"127.0.0.1", malformed);
             return 88;
         } catch (const std::runtime_error&) {
         }
     }
+    const auto pairs = directRoutes(L"192.0.2.2,192.0.2.2,198.51.100.2", L"192.0.2.5,192.0.2.6,198.51.100.5");
+    if (pairs[0].source.sin_addr.s_addr != pairs[1].source.sin_addr.s_addr ||
+        pairs[2].source.sin_addr.s_addr != address(L"198.51.100.2", 0).sin_addr.s_addr) return 113;
+    try {
+        directRoutes(L"192.0.2.2,198.51.100.2", L"192.0.2.5");
+        return 114;
+    } catch (const std::runtime_error&) {}
     if (!socketDeadlineTest()) return 28;
     if (!exchangeTest(query, false) || !exchangeTest(query, true) || !exchangeTest(query, false, true)) return 29;
     auto largeQuery = query;

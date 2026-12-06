@@ -451,9 +451,8 @@ private:
 
 constexpr size_t kMaxDirectResolvers = 3;
 
-// The physical resolvers, comma-separated in the interface's order: one to kMaxDirectResolvers distinct
-// IPv4 addresses, or the input is rejected whole.
-std::vector<sockaddr_in> resolverList(const std::wstring& text) {
+// One to three IPv4 addresses. Resolving multiple destinations can require the same source.
+std::vector<sockaddr_in> ipv4List(const std::wstring& text, uint16_t port) {
     std::vector<sockaddr_in> result;
     size_t start = 0;
     while (true) {
@@ -462,14 +461,30 @@ std::vector<sockaddr_in> resolverList(const std::wstring& text) {
         if (item.empty() || item.size() > 15 || result.size() == kMaxDirectResolvers) {
             throw std::runtime_error("The physical resolver list is malformed");
         }
-        const auto resolver = address(item.c_str(), 53);
+        const auto resolver = address(item.c_str(), port);
         for (const auto& existing : result) {
-            if (existing.sin_addr.s_addr == resolver.sin_addr.s_addr) throw std::runtime_error("The physical resolver list repeats an address");
+            if (port && existing.sin_addr.s_addr == resolver.sin_addr.s_addr) throw std::runtime_error("The physical resolver list repeats an address");
         }
         result.push_back(resolver);
         if (comma == text.size()) return result;
         start = comma + 1;
     }
+}
+
+struct DirectRoute {
+    sockaddr_in source;
+    sockaddr_in resolver;
+};
+
+std::vector<DirectRoute> directRoutes(const std::wstring& sourceText, const std::wstring& resolverText) {
+    const auto sources = ipv4List(sourceText, 0);
+    const auto resolvers = ipv4List(resolverText, 53);
+    if (sources.size() != 1 && sources.size() != resolvers.size())
+        throw std::runtime_error("Physical source and resolver counts differ");
+    std::vector<DirectRoute> routes;
+    for (size_t i = 0; i < resolvers.size(); ++i)
+        routes.push_back({sources.size() == 1 ? sources.front() : sources[i], resolvers[i]});
+    return routes;
 }
 
 // Which physical resolver is asked first. One that stops answering is passed over after a short wait, and
@@ -530,11 +545,11 @@ unsigned remainingMilliseconds(UpstreamDeadline deadline) {
 // With shareRemaining, every resolver still to be asked gets an equal share of the time left instead, so a
 // short reserve, such as the UDP fallback after TCP, is not spent on a dead first resolver alone.
 template <typename Exchange>
-std::optional<std::vector<char>> directExchange(const std::vector<char>& packet, sockaddr_in source,
-                                                const std::vector<sockaddr_in>& resolvers, DirectResolvers& state,
+std::optional<std::vector<char>> directExchange(const std::vector<char>& packet, const std::vector<DirectRoute>& routes,
+                                                DirectResolvers& state,
                                                 Exchange exchange, UpstreamDeadline deadline, size_t* answeredBy = nullptr,
                                                 bool shareRemaining = false) {
-    const auto order = state.order(resolvers.size());
+    const auto order = state.order(routes.size());
     bool primaryFailed = false;
     for (size_t position = 0; position < order.size(); ++position) {
         const unsigned remaining = remainingMilliseconds(deadline);
@@ -543,7 +558,8 @@ std::optional<std::vector<char>> directExchange(const std::vector<char>& packet,
         const unsigned timeout = left == 1        ? remaining
                                  : shareRemaining ? std::max(1u, remaining / static_cast<unsigned>(left))
                                                   : std::min(remaining, kPerResolverMilliseconds);
-        auto response = exchange(packet, source, resolvers[order[position]], timeout);
+        const auto& route = routes[order[position]];
+        auto response = exchange(packet, route.source, route.resolver, timeout);
         if (response) {
             state.answered(order[position], primaryFailed);
             if (answeredBy) *answeredBy = order[position];
@@ -597,21 +613,20 @@ std::optional<std::vector<char>> exchangeUdpRoute(const std::vector<char>& packe
     if (capacityLimited) *capacityLimited = !lease;
     if (!lease) return std::nullopt;
     const auto deadline = upstreamDeadline();
-    const sockaddr_in source = tunnel ? routes.tunnelSource : routes.directSource;
-    sockaddr_in resolver = routes.tunnelDns;
+    DirectRoute upstream{routes.tunnelSource, routes.tunnelDns};
     std::optional<std::vector<char>> response;
     if (tunnel) {
-        response = udpExchange(packet, source, resolver, remainingMilliseconds(deadline));
+        response = udpExchange(packet, upstream.source, upstream.resolver, remainingMilliseconds(deadline));
     } else {
         size_t answeredBy = 0;
-        response = directExchange(packet, source, routes.directDns, state,
+        response = directExchange(packet, routes.direct, state,
                                   [](auto&&... arguments) { return udpExchange(arguments...); }, deadline, &answeredBy);
-        resolver = routes.directDns[answeredBy];
+        upstream = routes.direct[answeredBy];
         resolverIndex = answeredBy;
     }
     if (response && response->size() >= 12 && (static_cast<unsigned char>((*response)[2]) & 0x02)) {
         if (const unsigned remaining = remainingMilliseconds(deadline)) {
-            auto whole = tcpExchange(packet, source, resolver, remaining);
+            auto whole = tcpExchange(packet, upstream.source, upstream.resolver, remaining);
             if (whole && whole->size() <= advertisedUdpSize(packet)) {
                 response = std::move(whole);
                 completed = true;
@@ -630,13 +645,13 @@ std::optional<std::vector<char>> exchangeTcpRoute(const std::vector<char>& packe
     if (!lease) return std::nullopt;
     const auto deadline = upstreamDeadline();
     if (tunnel) return tcpExchange(packet, routes.tunnelSource, routes.tunnelDns, remainingMilliseconds(deadline));
-    auto response = directExchange(packet, routes.directSource, routes.directDns, state,
+    auto response = directExchange(packet, routes.direct, state,
                                    [](auto&&... arguments) { return tcpExchange(arguments...); },
                                    deadline - std::chrono::milliseconds(kPerResolverMilliseconds));
     // Some consumer routers refuse upstream TCP/53. Preserve the client's TCP contract while using the same
     // configured router resolvers over UDP when that happens.
     if (!response || (response->size() >= 4 && (static_cast<unsigned char>((*response)[3]) & 0x0f) == 5)) {
-        response = directExchange(packet, routes.directSource, routes.directDns, state,
+        response = directExchange(packet, routes.direct, state,
                                   [](auto&&... arguments) { return udpExchange(arguments...); }, deadline, nullptr, true);
     }
     return response;
@@ -782,7 +797,7 @@ int wmain(int argc, wchar_t** argv) {
             traceName = replaceTraceSession(root);
         } else {
             included = loadIncludedPaths(argv[1]);
-            setRoutes({address(argv[2], 0), resolverList(argv[3]), address(argv[4], 0), address(argv[5], 53)});
+            setRoutes({directRoutes(argv[2], argv[3]), address(argv[4], 0), address(argv[5], 53)});
             traceName = argv[6];
         }
         const size_t includedCount = included.size();

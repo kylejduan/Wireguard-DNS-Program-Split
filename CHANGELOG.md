@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.3 - 2026-12-06
+
+- Windows now chooses each direct DNS server's IPv4 source using Windows route selection on the connected physical uplink. Adding a management address on another subnet no longer redirects DNS to that address. Addresses marked SkipAsSource are excluded.
+- Each resolver keeps its own source through UDP, TCP and failover. Existing single-source dispatcher inputs remain readable. The dispatcher logs the selected source and resolver when it loads the inputs.
+
 ## 0.6.2 - 2026-11-10
 
 - Windows: apply connected-route gating to opt-in adapter recovery, so stale

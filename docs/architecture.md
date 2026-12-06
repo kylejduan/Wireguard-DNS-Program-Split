@@ -57,6 +57,8 @@ Because unlisted payload does not traverse a universal TUN or user-mode packet e
 
 ## DNS attribution
 
+For each direct IPv4 DNS server, the dispatcher asks Windows which source address reaches it on the connected physical default interface. It accepts a preferred address eligible for source selection outside the IPv4 link-local range. Adding an unrelated management address therefore preserves the DNS binding when Windows still chooses the same source. A resolver without an eligible route is skipped. UDP, TCP, and resolver failover each use the binding for the destination being queried. The controller log records the selected sources and resolvers when the dispatcher loads its inputs.
+
 Windows commonly performs application DNS through the shared DNS Client service. The dispatcher therefore cannot classify the loopback packet's owner. It pairs the query with the DNS Client ETW event, whose process ID identifies the originating executable.
 
 Measured on the reference workstation on September 17, 2026, 200 paired lookups of common names through the dispatcher matched direct queries to the router at the median (+0.04 ms), with +2.3 ms at p90 and +7 ms at p99 and no failures; PowerShell's per-call cost set a floor of about 10 ms on both paths.

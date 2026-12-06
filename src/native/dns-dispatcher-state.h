@@ -2,9 +2,7 @@
 // Private implementation fragment of dns-dispatcher.cpp: inputs read from an installation's state
 // directory and reloaded in place, so repairs and included-app reloads never stop the dispatcher.
 struct Routes {
-    sockaddr_in directSource{};
-    // The physical resolvers in the interface's order, at most kMaxDirectResolvers.
-    std::vector<sockaddr_in> directDns;
+    std::vector<DirectRoute> direct;
     sockaddr_in tunnelSource{};
     sockaddr_in tunnelDns{};
 };
@@ -97,8 +95,7 @@ StateInputs readStateInputs(const std::wstring& root) {
         if (found == values.end()) throw std::runtime_error("Dispatcher inputs lack a field");
         return found->second;
     };
-    inputs.routes.directSource = address(field(L"direct-source").c_str(), 0);
-    inputs.routes.directDns = resolverList(field(L"direct-dns"));
+    inputs.routes.direct = directRoutes(field(L"direct-source"), field(L"direct-dns"));
     inputs.routes.tunnelSource = address(field(L"tunnel-source").c_str(), 0);
     inputs.routes.tunnelDns = address(field(L"tunnel-dns").c_str(), 53);
     const std::wstring identities = wideText(inputs.identitiesBytes);

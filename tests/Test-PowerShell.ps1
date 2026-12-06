@@ -529,8 +529,9 @@ try {
         $dispatcherValidateSource -match 'Test-ProgramSplitOwnedTcpListener -ProcessId \$process\.Id' -and
         $commonSource -match '(?s)function Test-ProgramSplitOwnedTcpListener.*?Get-NetTCPConnection.*?OwningProcess -eq \$ProcessId') `
         'dispatcher health validation retains independent socket ownership checks'
-    Assert-True ($dispatcherScriptSource -match '(?s)function Get-DirectNetwork.*?Get-ProgramSplitPhysicalDefault.*?Get-ProgramSplitPhysicalResolvers [^\n]*`\s*-InterfaceIndex \$physical\.InterfaceIndex') `
-        'the dispatcher snapshot takes its source address and resolvers from one chosen interface'
+    Assert-True ($dispatcherValidateSource -match 'Get-ProgramSplitDirectNetwork' -and
+        $dispatcherStartSource -match 'Get-ProgramSplitDirectNetwork') `
+        'dispatcher validation and start use the same physical DNS route selection'
     Assert-True ($dispatcherValidateSource -match 'Test-LoadedInputs \$process') `
         'dispatcher health validation requires the running dispatcher to have loaded the current inputs'
     Assert-True ($dispatcherStartSource -notmatch 'Start-Process|Invoke-LocalNrpt') `

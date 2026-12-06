@@ -755,6 +755,36 @@ function Get-ProgramSplitPhysicalDefault {
     return $winner.Route
 }
 
+function Get-ProgramSplitDirectNetwork {
+    param([Parameter(Mandatory)] [string] $AdapterName, [string] $TunnelDns)
+
+    $physical = Get-ProgramSplitPhysicalDefault -AdapterName $AdapterName
+    $resolvers = @(Get-ProgramSplitPhysicalResolvers -AdapterName $AdapterName -TunnelDns $TunnelDns `
+        -InterfaceIndex $physical.InterfaceIndex)
+    # Keep each resolver paired with the address Windows chose for that destination.
+    $sources = [Collections.Generic.List[string]]::new()
+    $destinations = [Collections.Generic.List[string]]::new()
+    foreach ($resolver in $resolvers) {
+        try {
+            $route = Find-NetRoute -RemoteIPAddress $resolver -InterfaceIndex $physical.InterfaceIndex -ErrorAction Stop
+        } catch { continue }
+        foreach ($entry in $route) {
+            if ($entry.CimClass.CimClassName -eq 'MSFT_NetIPAddress' -and $entry.InterfaceIndex -eq $physical.InterfaceIndex -and
+                $entry.AddressState -eq 'Preferred' -and -not $entry.SkipAsSource -and $entry.IPAddress -notlike '169.254.*') {
+                $sources.Add($entry.IPAddress)
+                $destinations.Add($resolver)
+                break
+            }
+        }
+    }
+    if ($sources.Count) {
+        # The existing one-source format also covers multiple resolvers sharing a source.
+        $source = if (@($sources | Select-Object -Unique).Count -eq 1) { $sources[0] } else { $sources -join ',' }
+        return [pscustomobject]@{ InterfaceIndex=$physical.InterfaceIndex; Source=$source; Resolver=($destinations -join ',') }
+    }
+    throw "Physical source address or pre-dispatch DNS resolver is unavailable. Interface $($physical.InterfaceIndex), resolvers [$($resolvers -join ',')]."
+}
+
 function Test-ProgramSplitPhysicalInputs {
     # True while the host still has the physical default route, source address and
     # pre-dispatch resolver the dispatcher needs. A transport failure without them is an
@@ -764,13 +794,8 @@ function Test-ProgramSplitPhysicalInputs {
     param([Parameter(Mandatory)] [string] $AdapterName, [string] $TunnelDns)
 
     try {
-        $physical = Get-ProgramSplitPhysicalDefault -AdapterName $AdapterName
-        $source = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $physical.InterfaceIndex -ErrorAction Stop |
-            Where-Object { $_.AddressState -eq 'Preferred' -and $_.IPAddress -notlike '169.254.*' } |
-            Select-Object -First 1 -ExpandProperty IPAddress
-        $resolvers = @(Get-ProgramSplitPhysicalResolvers -AdapterName $AdapterName -TunnelDns $TunnelDns `
-            -InterfaceIndex $physical.InterfaceIndex)
-        return [bool] ($source -and $resolvers.Count)
+        $null = Get-ProgramSplitDirectNetwork -AdapterName $AdapterName -TunnelDns $TunnelDns
+        return $true
     } catch { return $false }
 }
 

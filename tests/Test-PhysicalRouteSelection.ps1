@@ -8,7 +8,7 @@ function Assert-True([bool]$Condition,[string]$Message) {
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $RepositoryRoot 'src\powershell\Common.ps1'),[ref]$tokens,[ref]$errors)
 Assert-True ($errors.Count -eq 0) 'Common.ps1 parses'
-foreach($name in @('Get-ProgramSplitPhysicalDefault','Get-ProgramSplitPhysicalResolvers','Test-ProgramSplitPhysicalInputs')) {
+foreach($name in @('Get-ProgramSplitPhysicalDefault','Get-ProgramSplitPhysicalResolvers','Get-ProgramSplitDirectNetwork','Test-ProgramSplitPhysicalInputs')) {
     $definition=@($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true))
     Assert-True ($definition.Count -eq 1) "one $name implementation exists"
     . ([scriptblock]::Create($definition[0].Extent.Text))
@@ -18,9 +18,24 @@ function Get-NetRoute {param($AddressFamily,$DestinationPrefix,$PolicyStore,$Err
     $script:routes
 }
 $script:routeUnknown=$false
+# Address enumeration can put a manual alias before the DHCP lease.
+$dhcp = [pscustomobject]@{
+    CimClass=@{CimClassName='MSFT_NetIPAddress'}; InterfaceIndex=18; AddressState='Preferred'
+    IPAddress='203.0.113.10'; PrefixLength=24; PrefixOrigin='Dhcp'; SkipAsSource=$false
+}
+$aliasAddress = $dhcp.PSObject.Copy()
+$aliasAddress.IPAddress='192.0.2.3'
+$aliasAddress.PrefixOrigin='Manual'
+$script:addresses=@($dhcp)
 function Get-NetIPAddress {param($AddressFamily,$InterfaceIndex,$ErrorAction)
-    if($InterfaceIndex -eq 18){[pscustomobject]@{AddressState='Preferred';IPAddress='203.0.113.10'}}
-    else {[pscustomobject]@{AddressState='Tentative';IPAddress='198.51.100.10'}}
+    if($InterfaceIndex -eq 18){$script:addresses}
+}
+$script:sourcesByResolver=@{'203.0.113.53'=$dhcp}
+function Find-NetRoute {param($InterfaceIndex,$RemoteIPAddress,$ErrorAction)
+    Assert-True ($InterfaceIndex -eq 18) 'route lookup is constrained to the physical uplink'
+    [pscustomobject]@{CimClass=@{CimClassName='MSFT_NetRoute'}; InterfaceIndex=$InterfaceIndex}
+    if ($script:sourcesByResolver.ContainsKey($RemoteIPAddress)) { $script:sourcesByResolver[$RemoteIPAddress] }
+    else { throw 'No physical route to resolver' }
 }
 function Get-NetIPInterface {param($AddressFamily,$InterfaceIndex,$ErrorAction) $script:interfaces[[int]$InterfaceIndex]}
 function Get-DnsClientServerAddress {
@@ -59,11 +74,31 @@ Assert-True $rejected 'no connected physical uplink fails instead of selecting a
 Assert-True (-not (Test-ProgramSplitPhysicalInputs -AdapterName 'WireGuardSplit' -TunnelDns '10.2.0.1')) 'controller holds repairs when only stale physical routes remain'
 $script:interfaces[18].ConnectionState='Connected'
 $configuration=[pscustomobject]@{AdapterName='WireGuardSplit';TunnelDns='10.2.0.1'}
-$dispatcher=[Management.Automation.Language.Parser]::ParseFile((Join-Path $RepositoryRoot 'src\powershell\Invoke-DnsDispatcher.ps1'),[ref]$tokens,[ref]$errors)
-$direct=$dispatcher.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-DirectNetwork'},$true)
-. ([scriptblock]::Create($direct.Extent.Text))
-$network=Get-DirectNetwork
+function Get-FixtureNetwork {
+    Get-ProgramSplitDirectNetwork -AdapterName $configuration.AdapterName -TunnelDns $configuration.TunnelDns
+}
+$network=Get-FixtureNetwork
 Assert-True ($network.InterfaceIndex -eq 18 -and $network.Source -eq '203.0.113.10' -and $network.Resolver -eq '203.0.113.53') 'dispatcher source and resolver belong to the same connected uplink'
+$script:addresses=@($aliasAddress,$dhcp)
+$script:resolvers[18]=@('203.0.113.53','198.51.100.53')
+$script:sourcesByResolver['198.51.100.53']=$dhcp
+$network=Get-FixtureNetwork
+Assert-True ($network.Source -eq $dhcp.IPAddress -and $network.Resolver -eq '203.0.113.53,198.51.100.53') 'an added management alias cannot displace the DNS source or remove a backup resolver'
+$script:addresses=@($dhcp,$aliasAddress)
+Assert-True ((Get-FixtureNetwork).Source -eq $dhcp.IPAddress) 'address enumeration order does not change the dispatcher inputs'
+$script:sourcesByResolver['198.51.100.53']=$aliasAddress
+$network=Get-FixtureNetwork
+Assert-True ($network.Source -eq '203.0.113.10,192.0.2.3' -and $network.Resolver -eq '203.0.113.53,198.51.100.53') 'resolvers reached through different subnets keep their own ordered source bindings'
+$aliasAddress.SkipAsSource=$true
+$script:sourcesByResolver['203.0.113.53']=$aliasAddress
+$script:sourcesByResolver['198.51.100.53']=$dhcp
+$network=Get-FixtureNetwork
+Assert-True ($network.Source -eq $dhcp.IPAddress -and $network.Resolver -eq '198.51.100.53') 'an ineligible primary source leaves the secondary resolver usable'
+$script:sourcesByResolver.Remove('198.51.100.53')
+$rejected=$false
+try {$null=Get-FixtureNetwork} catch {$rejected=$_.Exception.Message -like '*Physical source address or pre-dispatch DNS resolver is unavailable*'}
+Assert-True $rejected 'no eligible route source rejects the snapshot'
+Assert-True (-not (Test-ProgramSplitPhysicalInputs -AdapterName 'WireGuardSplit' -TunnelDns '10.2.0.1')) 'the controller holds when no resolver has an eligible source'
 $script:interfaces[18].ConnectionState='Disconnected'
 # Compose the recovery gate with the actual selector, not a stubbed winner.
 . (Join-Path $RepositoryRoot 'src\powershell\NetworkRecovery.ps1')
