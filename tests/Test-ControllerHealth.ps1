@@ -81,15 +81,21 @@ Assert-True ($inputsFunction.Count -eq 1) 'Common defines the physical-input tes
 . ([scriptblock]::Create($inputsFunction[0].Extent.Text))
 $resolverFunction = @($commonAst.FindAll({
     param($node)
-    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Get-ProgramSplitPhysicalResolver', 'Get-ProgramSplitPhysicalResolvers')
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Get-ProgramSplitPhysicalResolver', 'Get-ProgramSplitPhysicalResolvers', 'Get-ProgramSplitDirectNetwork')
 }, $true))
-Assert-True ($resolverFunction.Count -eq 2) 'Common defines the physical-resolver lookups once'
+Assert-True ($resolverFunction.Count -eq 3) 'Common defines the physical-resolver lookups once'
 foreach ($function in $resolverFunction) { . ([scriptblock]::Create($function.Extent.Text)) }
 $script:physicalRoute = [pscustomobject]@{ InterfaceIndex = 15 }
 $script:addresses = @([pscustomobject]@{ AddressState = 'Preferred'; IPAddress = '192.168.1.100' })
 $script:servers = @([pscustomobject]@{ ServerAddresses = @('192.168.1.1') })
 function Get-ProgramSplitPhysicalDefault { param([string] $AdapterName) if (-not $script:physicalRoute) { throw 'No physical IPv4 default gateway found.' } $script:physicalRoute }
-function Get-NetIPAddress { param($AddressFamily, $InterfaceIndex, $ErrorAction) $script:addresses }
+function Find-NetRoute {
+    param($InterfaceIndex, $RemoteIPAddress, $ErrorAction)
+    foreach ($address in $script:addresses) {
+        [pscustomobject]@{CimClass=@{CimClassName='MSFT_NetIPAddress'}; InterfaceIndex=$InterfaceIndex
+            IPAddress=$address.IPAddress; AddressState=$address.AddressState; SkipAsSource=$false}
+    }
+}
 function Get-DnsClientServerAddress { param($AddressFamily, $InterfaceIndex, $ErrorAction) $script:servers }
 Assert-True (Test-ProgramSplitPhysicalInputs -AdapterName 'WireGuardSplit' -TunnelDns '10.2.0.1') `
     'a preferred physical address and a foreign resolver count as usable uplink inputs'

@@ -146,18 +146,6 @@ function Request-Reload {
     }
 }
 
-function Get-DirectNetwork {
-    $physical = Get-ProgramSplitPhysicalDefault -AdapterName $configuration.AdapterName
-    $source = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $physical.InterfaceIndex |
-        Where-Object { $_.AddressState -eq 'Preferred' -and $_.IPAddress -notlike '169.254.*' } |
-        Select-Object -First 1 -ExpandProperty IPAddress
-    # Every listed resolver, in order: the dispatcher passes over one that stops answering.
-    $resolvers = @(Get-ProgramSplitPhysicalResolvers -AdapterName $configuration.AdapterName -TunnelDns $configuration.TunnelDns `
-        -InterfaceIndex $physical.InterfaceIndex)
-    if (-not $source -or -not $resolvers.Count) { throw 'Physical source address or pre-dispatch DNS resolver is unavailable.' }
-    [pscustomobject]@{ InterfaceIndex = $physical.InterfaceIndex; Source = $source; Resolver = ($resolvers -join ',') }
-}
-
 if ($Action -eq 'Status') {
     $process = Get-ManagedProcess
     if ($process) { [pscustomobject]@{ State = 'Running'; ProcessId = $process.Id; IncludedAppsFile = $IncludedAppsFile } }
@@ -186,9 +174,9 @@ if ($Action -eq 'Validate') {
             $pair = $line -split '=', 2
             if ($pair.Count -eq 2) { $inputs[$pair[0]] = $pair[1] }
         }
-        $current = Get-DirectNetwork
+        $current = Get-ProgramSplitDirectNetwork -AdapterName $configuration.AdapterName -TunnelDns $configuration.TunnelDns
         if ($inputs['direct-source'] -ne $current.Source -or $inputs['direct-dns'] -ne $current.Resolver) {
-            throw 'The active physical route, source address, or DNS resolver changed.'
+            throw "The active physical route, source address, or DNS resolver changed. Loaded $($inputs['direct-source']) -> $($inputs['direct-dns']), selected $($current.Source) -> $($current.Resolver) on interface $($current.InterfaceIndex)."
         }
         # The probe's result comes through pipes; its log files are a best-effort copy, so a reader holding
         # one open cannot fail validation and turn into a repair.
@@ -236,7 +224,7 @@ foreach ($path in @($exe, $identities)) {
 # Check a running worker's event before replacing its inputs. Keep its working
 # configuration intact when this caller cannot signal the SYSTEM-owned event.
 Assert-ReloadAccess
-$network = Get-DirectNetwork
+$network = Get-ProgramSplitDirectNetwork -AdapterName $configuration.AdapterName -TunnelDns $configuration.TunnelDns
 $text = "# wgps-dispatcher-inputs 1`r`ndirect-source=$($network.Source)`r`ndirect-dns=$($network.Resolver)`r`n" +
     "tunnel-source=$($configuration.TunnelAddress)`r`ntunnel-dns=$($configuration.TunnelDns)`r`n"
 $temporary = "$inputsFile.$PID.tmp"
@@ -262,7 +250,7 @@ while ($timer.Elapsed.TotalSeconds -lt 20) {
     $process = Get-ManagedProcess
     if (Test-LoadedInputs $process) {
         $count = @([IO.File]::ReadAllLines($loadedIdentities) | Where-Object { $_ -and -not $_.StartsWith('#') }).Count
-        Write-Output "DNS dispatcher $($process.Id) ready with the current inputs for $count resolved included application(s)."
+        Write-Output "DNS dispatcher $($process.Id) ready with the current inputs for $count resolved included application(s). Direct DNS on interface $($network.InterfaceIndex): $($network.Source) -> $($network.Resolver)."
         exit 0
     }
     if ($process -and (-not $lastRequest -or $timer.Elapsed - $lastRequest -ge [TimeSpan]::FromSeconds(2))) {
