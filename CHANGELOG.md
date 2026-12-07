@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.4 - 2026-12-06
 
 - Windows revalidates direct DNS when an IPv4 interface, address, or route changes. The controller coalesces notifications on its existing loop and keeps the 30-second full health check as a backstop.
 
