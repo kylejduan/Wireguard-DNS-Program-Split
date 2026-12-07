@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Windows revalidates direct DNS when an IPv4 interface, address, or route changes. The controller coalesces notifications on its existing loop and keeps the 30-second full health check as a backstop.
+
 ## 0.6.3 - 2026-12-06
 
 - Windows now chooses each direct DNS server's IPv4 source using Windows route selection on the connected physical uplink. Adding a management address on another subnet no longer redirects DNS to that address. Addresses marked SkipAsSource are excluded.
