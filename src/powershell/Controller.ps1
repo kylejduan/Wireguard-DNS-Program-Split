@@ -10,6 +10,7 @@ $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'NetworkRecovery.ps1')
 . (Join-Path $PSScriptRoot 'RepairPolicy.ps1')
 . (Join-Path $PSScriptRoot 'RecoveryStability.ps1')
+. (Join-Path $PSScriptRoot 'UplinkNotifications.ps1')
 Assert-ProgramSplit64BitPowerShell
 $configuration = Get-ProgramSplitConfiguration -Root $root
 $state = Join-Path $root 'state'
@@ -821,6 +822,8 @@ if (-not $StopEventHandle) {
 [IO.Directory]::CreateDirectory($state) | Out-Null
 [IO.Directory]::CreateDirectory($logs) | Out-Null
 $lastHealth = [TimeSpan]::Zero
+$nextUplinkValidation = [TimeSpan]::Zero
+$uplinkNotifications = $null
 $nextAdapterMaintenance = [TimeSpan]::Zero
 $nextRepair = [TimeSpan]::Zero
 $repairDelaySeconds = 2
@@ -844,6 +847,10 @@ try {
         $stopEvent.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new(
             [IntPtr]$StopEventHandle, $true)
     }
+    try {
+        $uplinkNotifications = New-ProgramSplitUplinkNotifications
+        Write-ControllerLog 'Watching IPv4 interface, address and route changes for direct DNS.'
+    } catch { Write-ControllerLog "IPv4 change notifications unavailable; using periodic health checks: $($_.Exception.Message)" }
     while ($true) {
         if ($stopEvent -and $stopEvent.WaitOne(0)) {
             if (-not $stopRequestedAt) {
@@ -955,9 +962,8 @@ try {
                 Invoke-Repair
                 $lastHealth = Get-ControllerElapsed
             }
-        } elseif ((Get-ControllerElapsed) - $lastHealth -gt [TimeSpan]::FromSeconds(30)) {
-            Invoke-ProgramSplitHealthRound
-            $lastHealth = Get-ControllerElapsed
+        } else {
+            Invoke-ProgramSplitScheduledHealth $uplinkNotifications
         }
         if ($desired -and (Get-ControllerElapsed) -ge $nextAdapterMaintenance -and (Test-StackActive)) {
             Invoke-AdapterMaintenance
@@ -972,6 +978,7 @@ try {
         else { Start-Sleep -Milliseconds $loopWaitMilliseconds }
     }
 } finally {
+    if ($uplinkNotifications) { $uplinkNotifications.Dispose() }
     Stop-ValidationWorker
     if ($stopEvent) { $stopEvent.Dispose() }
     if ($mutex) {
