@@ -14,6 +14,7 @@ import uuid
 
 from fixtures import vpn_fixture, run
 from wg_program_split.config import Profile
+from wg_program_split.inventory import _ipv4_health_batch
 from wg_program_split.network import Network, NetworkError, _legacy_mask, allocate, inspect, run_command
 from wg_program_split import ownership as own
 
@@ -164,6 +165,13 @@ def main():
                         receipt = network.prepare(guard_blocked=True)
                         assert network.health().ready
                         passed('real owned acquisition and complete effective network readback')
+                        batch = _ipv4_health_batch(runner)
+                        assert batch is not None
+                        single = network._snapshot()
+                        assert batch['routes'] == single['routes'] and batch['rules'] == single['rules']
+                        addresses = json.loads(runner(('ip', '-j', '-4', 'address', 'show', 'dev', 'wgps0')))
+                        assert batch['addresses'] == addresses
+                        passed('fresh IPv4 batch matches separate routing, policy and interface observations')
                         main_routes = json.loads(run('ip', '-j', '-4', 'route', 'show', 'table', 'main').stdout)
                         assert not any(route.get('dev') == 'wgps0' for route in main_routes)
                         passed('profile prefix does not change unlisted main routes')

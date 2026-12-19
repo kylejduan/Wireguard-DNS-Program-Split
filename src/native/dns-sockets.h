@@ -20,7 +20,7 @@ bool nonblocking(SOCKET socketHandle) {
 }
 
 bool socketReady(SOCKET socketHandle, bool writing, Deadline deadline) {
-    while (gRunning) {
+    while (gDispatcher.running()) {
         const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
             deadline - std::chrono::steady_clock::now()).count();
         if (remaining <= 0) return false;

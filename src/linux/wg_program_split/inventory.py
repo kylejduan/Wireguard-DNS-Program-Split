@@ -2,6 +2,7 @@
 """Bounded command execution and read-only parsing of routing, nftables,
 iptables and WireGuard inventories."""
 import base64
+import functools
 import hashlib
 import json
 import os
@@ -149,9 +150,19 @@ def _legacy_tables_absent(tool):
         return False
 
 
+class _NetworkTimeout(NetworkError):
+    pass
+
+
 def _spawn(argv, input):
+    # A dump interrupted during a kernel change may be valid JSON with a
+    # warning. Require a quiet ip listing, including on an individual retry.
+    quiet = argv[:2] == ('ip', '-j') and ('show' in argv or '-batch' in argv)
     try:
-        return capture(tuple(argv), input=input.encode('utf-8') if input is not None else None, timeout=15)
+        return capture(tuple(argv), input=input.encode('utf-8') if input is not None else None,
+                       timeout=15, **({'stderr_maximum': 0} if quiet else {}))
+    except subprocess.TimeoutExpired:
+        raise _NetworkTimeout('network command timed out; inspect effective state') from None
     except (OSError, UnicodeError, subprocess.SubprocessError):
         raise NetworkError('network command failed, timed out or exceeded output limits; inspect effective state') from None
 
@@ -179,6 +190,8 @@ def run_command(argv, *, input=None):
 def _call(runner, *argv, input=None):
     try:
         return runner(tuple(argv), input=input)
+    except (_NetworkTimeout, subprocess.TimeoutExpired):
+        raise _NetworkTimeout('network command timed out; inspect effective state') from None
     except Exception:
         raise NetworkError('network command failed; effective state may require inspection') from None
 
@@ -188,6 +201,47 @@ def _json(runner, *argv):
         return json.loads(_call(runner, *argv))
     except (ValueError, TypeError):
         raise NetworkError('network inventory is not valid JSON') from None
+
+
+# Literal read-only commands. No profile value or kernel text enters the batch.
+_IP_HEALTH_BATCH = 'route show table all\nrule show\naddress show dev wgps0\n'
+
+
+def _ipv4_health_batch(runner):
+    """Read three fresh IPv4 listings in one ip process or discard the entire batch."""
+    try:
+        text = _call(runner, 'ip', '-j', '-4', '-batch', '-', input=_IP_HEALTH_BATCH)
+        return _decode_ipv4_health(text, 'wgps0')
+    except _NetworkTimeout:
+        # A stalled reader already consumed its budget. Do not retry it.
+        raise
+    except (NetworkError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def _decode_ipv4_health(text, interface):
+    decoder = json.JSONDecoder()
+    end = 0
+    result = {}
+    # iproute2 writes adjacent JSON arrays. Consume exactly three documents,
+    # including pretty-printed records and escaped newlines in JSON strings.
+    for key in ('routes', 'rules', 'addresses'):
+        while end < len(text) and text[end] in ' \t\r\n':
+            end += 1
+        rows, end = decoder.raw_decode(text, end)
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            return None
+        result[key] = rows
+    if (text[end:].strip(' \t\r\n') or
+            any('dst' not in row for row in result['routes']) or
+            any('priority' not in row for row in result['rules']) or
+            len(result['addresses']) != 1):
+        return None
+    address = result['addresses'][0]
+    if (address.get('ifname') != interface or type(address.get('ifindex')) is not int or
+            not isinstance(address.get('addr_info'), list)):
+        return None
+    return result
 
 
 def _u32(value):
@@ -587,8 +641,24 @@ def _rule(record, chains):
     return tokens[2:index], quoted[2:index], name, rest
 
 
-def _legacy_mask(text):
-    """Packet-mark bits an iptables dump can read or write.
+def _legacy_rules(text, error):
+    """Stream each record once. Chain names are scoped to one table."""
+    chains = set()
+    try:
+        for record in _iptables_records(text):
+            first, quoted = record[0]
+            if first.startswith('*') and not quoted:
+                chains.clear()
+            elif first.startswith(':') and not quoted:
+                chains.add(first[1:])
+            elif len(record) != 1 or first != 'COMMIT':
+                yield _rule(record, chains)
+    except (ValueError, IndexError):
+        raise NetworkError(error) from None
+
+
+def _rule_mask(matches, quoted, target, rest):
+    """Packet-mark bits an iptables rule can read or write.
 
     Each rule is parsed by structure from unquoted keywords only: chain
     declarations and comments are skipped, a jump to a declared chain is not a
@@ -606,106 +676,103 @@ def _legacy_mask(text):
     are not interpreted and may repeat values.
     """
     used = 0
-    chains = set()
     try:
-        records = list(_iptables_records(text))
-    except ValueError:
+        for index, token in enumerate(matches):
+            if quoted[index]:
+                continue
+            if token == '--mark':
+                # Printed as "-m mark --mark V" or "-m mark ! --mark V".
+                start = index - 3 if index >= 3 and matches[index - 1] == '!' else index - 2
+                if (start < 0 or matches[start] not in ('-m', '--match') or quoted[start] or
+                        matches[start + 1] not in ('mark', 'connmark') or index + 1 >= len(matches)):
+                    raise ValueError
+                value, mask = _split_mark(matches[index + 1])
+                if matches[start + 1] == 'mark':
+                    used |= value | mask
+            elif token == '--restore-skmark':
+                raise ValueError  # socket: the one match that writes the packet mark.
+            elif token in _MARK_OPERATIONS or token in ('--nfmask', '--ctmask', '--tproxy-mark',
+                                                        '--left-shift-mark', '--right-shift-mark'):
+                raise ValueError  # A mark target option outside its target.
+        if target is not None and target not in _MARK_TARGETS and target not in _NON_MARK_TARGETS:
+            # IPMARK, HMARK and any target not known to leave the mark alone.
+            raise NetworkError(f'iptables target {target} may write the packet mark and is not '
+                               'modelled; refused as a conflict')
+        if target in _MARK_TARGETS:
+            options = {}
+            index = 0
+            while index < len(rest):
+                token, is_quoted = rest[index]
+                if is_quoted or token not in _MARK_TARGETS[target] or token in options:
+                    raise ValueError
+                if token in _MARK_FLAGS:
+                    options[token] = True
+                    index += 1
+                else:
+                    value, value_quoted = rest[index + 1]
+                    if value_quoted:
+                        raise ValueError
+                    options[token] = value
+                    index += 2
+            used |= _target_bits(target, options)
+        elif target == 'SET' and ('--map-mark', False) in rest:
+            raise ValueError  # Only SET, of the other targets, writes the packet mark.
+    except (ValueError, IndexError):
         raise NetworkError('unsupported iptables mark state') from None
-    for record in records:
-        first = record[0][0]
-        if first.startswith('*') and not record[0][1]:
-            chains = set()  # A new table; its chains are declared next.
-            continue
-        if first.startswith(':') and not record[0][1]:
-            chains.add(first[1:])
-            continue
-        if [token for token, _ in record] == ['COMMIT']:
-            continue
-        try:
-            matches, quoted, target, rest = _rule(record, chains)
-            for index, token in enumerate(matches):
-                if quoted[index]:
-                    continue
-                if token == '--mark':
-                    # Printed as "-m mark --mark V" or "-m mark ! --mark V".
-                    start = index - 3 if index >= 3 and matches[index - 1] == '!' else index - 2
-                    if (start < 0 or matches[start] not in ('-m', '--match') or quoted[start] or
-                            matches[start + 1] not in ('mark', 'connmark') or index + 1 >= len(matches)):
-                        raise ValueError
-                    value, mask = _split_mark(matches[index + 1])
-                    if matches[start + 1] == 'mark':
-                        used |= value | mask
-                elif token == '--restore-skmark':
-                    raise ValueError  # socket: the one match that writes the packet mark.
-                elif token in _MARK_OPERATIONS or token in ('--nfmask', '--ctmask', '--tproxy-mark',
-                                                            '--left-shift-mark', '--right-shift-mark'):
-                    raise ValueError  # A mark target option outside its target.
-            if target is not None and target not in _MARK_TARGETS and target not in _NON_MARK_TARGETS:
-                # IPMARK, HMARK and any target not known to leave the mark alone.
-                raise NetworkError(f'iptables target {target} may write the packet mark and is not '
-                                   'modelled; refused as a conflict')
-            if target in _MARK_TARGETS:
-                options = {}
-                index = 0
-                while index < len(rest):
-                    token, is_quoted = rest[index]
-                    if is_quoted or token not in _MARK_TARGETS[target] or token in options:
-                        raise ValueError
-                    if token in _MARK_FLAGS:
-                        options[token] = True
-                        index += 1
-                    else:
-                        value, value_quoted = rest[index + 1]
-                        if value_quoted:
-                            raise ValueError
-                        options[token] = value
-                        index += 2
-                used |= _target_bits(target, options)
-            elif target == 'SET' and ('--map-mark', False) in rest:
-                raise ValueError  # Only SET, of the other targets, writes the packet mark.
-        except (ValueError, IndexError):
-            raise NetworkError('unsupported iptables mark state') from None
+    return used
+
+
+def _collect_zones(target, rest, zones):
+    """Read only the CT target's own unquoted options."""
+    if target != 'CT':
+        return
+    try:
+        index = 0
+        while index < len(rest):
+            option, is_quoted = rest[index]
+            if not is_quoted and option in ('--zone', '--zone-orig', '--zone-reply'):
+                value, value_quoted = rest[index + 1]
+                zone = _u32(value)
+                if value_quoted or zone > 65535:
+                    raise ValueError  # Also "mark": a zone taken from the packet mark.
+                zones.add(zone)
+                index += 2
+                continue
+            if not is_quoted and option.startswith('--zone'):
+                raise ValueError
+            index += 1
+    except (ValueError, IndexError, NetworkError):
+        raise NetworkError('unsupported legacy conntrack zone state') from None
+
+
+def _parse_legacy_usage(text):
+    """One pass for both claims, including CT rules that also match a mark."""
+    used, zones = 0, set()
+    for matches, quoted, target, rest in _legacy_rules(text, 'unsupported iptables mark state'):
+        used |= _rule_mask(matches, quoted, target, rest)
+        _collect_zones(target, rest, zones)
+    return used, frozenset(zones)
+
+
+# One entry per possible dump. Large iptables listings need not stay resident.
+_cached_legacy_usage = functools.lru_cache(maxsize=len(_IPTABLES_DUMPS))(_parse_legacy_usage)
+
+
+def _legacy_usage(text):
+    return _cached_legacy_usage(text) if len(text) <= 256 * 1024 else _parse_legacy_usage(text)
+
+
+def _legacy_mask(text):
+    used = 0
+    for rule in _legacy_rules(text, 'unsupported iptables mark state'):
+        used |= _rule_mask(*rule)
     return used
 
 
 def _legacy_zones(text):
-    """Conntrack zones the CT target assigns in an iptables dump; only the CT
-    target extension's own unquoted options are read."""
-    zones, chains = set(), set()
-    try:
-        records = list(_iptables_records(text))
-    except ValueError:
-        raise NetworkError('unsupported legacy conntrack zone state') from None
-    for record in records:
-        first = record[0][0]
-        if first.startswith('*') and not record[0][1]:
-            chains = set()
-            continue
-        if first.startswith(':') and not record[0][1]:
-            chains.add(first[1:])
-            continue
-        if [token for token, _ in record] == ['COMMIT']:
-            continue
-        try:
-            _, _, target, rest = _rule(record, chains)
-            if target != 'CT':
-                continue
-            index = 0
-            while index < len(rest):
-                option, is_quoted = rest[index]
-                if not is_quoted and option in ('--zone', '--zone-orig', '--zone-reply'):
-                    value, value_quoted = rest[index + 1]
-                    zone = _u32(value)
-                    if value_quoted or zone > 65535:
-                        raise ValueError  # Also "mark": a zone taken from the packet mark.
-                    zones.add(zone)
-                    index += 2
-                    continue
-                if not is_quoted and option.startswith('--zone'):
-                    raise ValueError
-                index += 1
-        except (ValueError, IndexError, NetworkError):
-            raise NetworkError('unsupported legacy conntrack zone state') from None
+    zones = set()
+    for _, _, target, rest in _legacy_rules(text, 'unsupported legacy conntrack zone state'):
+        _collect_zones(target, rest, zones)
     return zones
 
 

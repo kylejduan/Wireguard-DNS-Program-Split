@@ -31,6 +31,12 @@ class CommandTests(unittest.TestCase):
                 self.run_script(code, stderr_maximum=128)
             self.assertNotIn('private', str(error.exception))
 
+    def test_quiet_listing_rejects_warning_even_with_successful_json(self):
+        with self.assertRaises(subprocess.SubprocessError):
+            self.run_script('import sys; print("[]"); sys.stderr.write("warning")', stderr_maximum=0)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.run_script('import time; time.sleep(60)', timeout=.2)
+
     def test_timeout_and_overflow_reap_child(self):
         with tempfile.TemporaryDirectory() as temp:
             pid = Path(temp) / 'pid'

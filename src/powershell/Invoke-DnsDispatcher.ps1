@@ -160,8 +160,7 @@ if ($Action -eq 'Validate') {
         if (-not $process) { throw 'The managed DNS dispatcher process is unavailable.' }
         $traceNames = @(Get-OwnedTraceNames)
         if ($traceNames.Count -ne 1) { throw 'The managed DNS dispatcher must own exactly one ETW session.' }
-        $udpEndpoint = Get-NetUDPEndpoint -LocalAddress '127.0.0.1' -LocalPort 53 -ErrorAction SilentlyContinue |
-            Where-Object { $_.OwningProcess -eq $process.Id }
+        $udpEndpoint = Test-ProgramSplitOwnedUdpEndpoint -ProcessId $process.Id
         if (-not $udpEndpoint -or -not (Test-ProgramSplitOwnedTcpListener -ProcessId $process.Id)) {
             throw 'The managed DNS dispatcher does not own working UDP/TCP listeners on loopback port 53.'
         }

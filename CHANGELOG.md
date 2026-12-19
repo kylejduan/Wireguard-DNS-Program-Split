@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Windows checks loopback socket ownership and controller state with less overhead. The dispatcher parses UDP questions once and reuses up to two idle workers without queuing bursts or relaxing attribution checks. Waiting UDP exchanges allocate reply storage only when data is ready.
+- Idle Windows DNS listeners and the reload thread wake on events. The dispatcher reduces work per DNS event and uses a fresh source-bound UDP socket with explicit resolver address and port checks for each attempt.
+- The Windows supervisor reuses one loopback socket for successful heartbeat checks. It verifies the complete reply and opens a fresh socket after a failed check, a dispatcher change or transaction ID wraparound.
+- Linux reads three IPv4 health listings in one process when supported. It retries unusable output with fresh individual listings and rejects timed-out or incomplete observations.
+- Linux reuses analysis of identical firewall listings and reads iptables marks and conntrack zones in a single pass. Health checks still detect changed rules and profiles on the next observation.
+
 ## 0.6.4 - 2026-12-06
 
 - Windows revalidates direct DNS when an IPv4 interface, address, or route changes. The controller coalesces notifications on its existing loop and keeps the 30-second full health check as a backstop.

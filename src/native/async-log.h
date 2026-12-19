@@ -48,21 +48,23 @@ public:
     AsyncLog(const AsyncLog&) = delete;
     AsyncLog& operator=(const AsyncLog&) = delete;
 
-    bool write(std::string_view bytes) noexcept {
+    bool write(std::string message) noexcept {
         try {
-            if (!state_->accepting || bytes.size() > kMaxMessageBytes) return drop();
-            // Allocate/copy outside the queue lock. Queue slots are fixed and
-            // moved by swap; the writer never holds this lock during sink I/O.
-            std::string message(bytes);
+            if (!state_->accepting || message.size() > kMaxMessageBytes) return drop();
+            // Count retained storage, including any spare producer capacity.
+            const auto bytes = message.capacity();
+            // The producer has already encoded the line. Transfer its storage
+            // to the writer and wake once per transition from an empty queue.
             std::unique_lock lock(state_->mutex);
             if (!state_->accepting || state_->count == kMaxMessages ||
-                bytes.size() > kMaxBytes - state_->bytes) return drop();
+                bytes > kMaxBytes - state_->bytes) return drop();
+            const bool wake = !state_->count;
             state_->slots[state_->tail].swap(message);
             state_->tail = (state_->tail + 1) % kMaxMessages;
             ++state_->count;
-            state_->bytes += bytes.size();
+            state_->bytes += bytes;
             lock.unlock();
-            SetEvent(state_->ready);
+            if (wake) SetEvent(state_->ready);
             return true;
         } catch (...) { return drop(); }
     }
@@ -108,7 +110,7 @@ private:
                             message.swap(state->slots[state->head]);
                             state->head = (state->head + 1) % kMaxMessages;
                             --state->count;
-                            state->bytes -= message.size();
+                            state->bytes -= message.capacity();
                         }
                     }
                     const auto lost = state->dropped.load();

@@ -37,7 +37,11 @@ function Find-NetRoute {param($InterfaceIndex,$RemoteIPAddress,$ErrorAction)
     if ($script:sourcesByResolver.ContainsKey($RemoteIPAddress)) { $script:sourcesByResolver[$RemoteIPAddress] }
     else { throw 'No physical route to resolver' }
 }
-function Get-NetIPInterface {param($AddressFamily,$InterfaceIndex,$ErrorAction) $script:interfaces[[int]$InterfaceIndex]}
+function Get-NetIPInterface {
+    param($AddressFamily,$InterfaceIndex,$ErrorAction)
+    if ($InterfaceIndex -eq 28) { throw 'The excluded tunnel should not need an interface query.' }
+    $script:interfaces[[int]$InterfaceIndex]
+}
 function Get-DnsClientServerAddress {
     param($AddressFamily,$InterfaceIndex,$ErrorAction)
     [pscustomobject]@{ServerAddresses=@($script:resolvers[[int]$InterfaceIndex])}

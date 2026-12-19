@@ -254,6 +254,21 @@ try {
     $tunnelRetryFile = Join-Path $state 'tunnel-retry'
     $dispatcherSupervisedFile = Join-Path $state 'dns-dispatcher.supervised'
     $stackStoppedFile = Join-Path $state 'stack-stopped'
+    # Exercise the loop's actual enabled-marker expression without running a controller.
+    $enabledFile = Join-Path $state 'enabled'
+    $assignment = $ast.Find({
+        param($item)
+        $item -is [Management.Automation.Language.AssignmentStatementAst] -and $item.Left.Extent.Text -eq '$desired'
+    }, $true)
+    $readDesired = [scriptblock]::Create($assignment.Extent.Text + [Environment]::NewLine + '$desired')
+    Assert-True (-not (& $readDesired)) 'missing enabled marker is inactive'
+    [IO.Directory]::CreateDirectory($enabledFile) | Out-Null
+    Assert-True (-not (& $readDesired)) 'an enabled directory cannot substitute for the file'
+    [IO.Directory]::Delete($enabledFile)
+    [IO.File]::WriteAllText($enabledFile, 'enabled')
+    Assert-True (& $readDesired) 'an enabled file takes effect immediately'
+    [IO.File]::Delete($enabledFile)
+    Assert-True (-not (& $readDesired)) 'deleting the marker takes effect on the next pass'
     $errorFile = Join-Path $state 'last-error.txt'
     $configuration = [pscustomobject]@{
         ServiceName = 'WireGuardTunnel$WireGuardSplit'; AdapterName = 'WireGuardSplit'; NrptDisplayName = 'owned'
@@ -283,6 +298,15 @@ try {
         'a stopped tunnel host under intact per-application components is reported as tunnel-only'
     $script:serviceStatus = 'Running'
     Assert-True ((Test-StackActive) -and $script:nrptQueries -eq 1) 'a complete stack is active without querying NRPT for a stopped tunnel'
+    foreach ($marker in $activeFile, $filtersInstalledFile, (Join-Path $state 'dns-etw-session.txt'), $dispatcherSupervisedFile) {
+        Remove-Item -LiteralPath $marker
+        Assert-True ((Get-StackState) -eq 'Inactive') 'every marker is read again on the next pass'
+        $null = [IO.Directory]::CreateDirectory($marker)
+        Assert-True ((Get-StackState) -eq 'Inactive') 'a directory cannot stand in for a state file'
+        [IO.Directory]::Delete($marker)
+        [IO.File]::WriteAllText($marker, 'restored')
+        Assert-True (Test-StackActive) 'a restored marker is observed immediately'
+    }
     $script:dispatcherRunning = $false
     Assert-True (Test-StackActive) 'a dispatcher between supervised processes needs no stack repair'
     $script:dispatcherRunning = $true

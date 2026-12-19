@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reused nf_tables listings and memoized ruleset analysis; no system changes."""
+from dataclasses import replace
 import json
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -24,6 +26,90 @@ class CachedInventoryTests(unittest.TestCase):
         self.kernel = Kernel()
         self.net = network.Network(PROFILE, self.fd, runner=self.kernel, boot_id=BOOT,
                                    wireguard_root=wireguard, owner_uid=os.getuid())
+
+    def test_ipv4_batch_is_fresh_and_only_used_for_health(self):
+        batch = ('ip', '-j', '-4', '-batch', '-')
+        self.net.prepare(guard_blocked=True)
+        self.kernel.calls.clear()
+        self.net._snapshot()
+        self.assertNotIn(batch, self.kernel.calls)
+        self.kernel.calls.clear()
+        self.assertTrue(self.net.health().ready)
+        self.assertEqual([cmd for cmd in self.kernel.calls if cmd[0] == 'ip'], [
+            ('ip', '-j', '-d', 'link', 'show'), batch, ('ip', '-j', '-6', 'rule', 'show')])
+        self.kernel.addresses[0]['noprefixroute'] = False
+        self.assertIn('interface:wgps0', self.net.health().changed)
+        self.kernel.addresses[0]['noprefixroute'] = True
+        self.kernel.rules.append({'priority': 40, 'fwmark': 1})
+        self.assertIn('allocation:foreign', self.net.health().changed)
+        self.kernel.rules.pop()
+        self.kernel.routes.append({'table': self.net.allocation.routing_table, 'dst': '192.0.2.0/24'})
+        self.assertIn('routing_table:foreign', self.net.health().changed)
+        self.kernel.routes.pop()
+        self.assertTrue(self.net.health().ready)
+        self.assertEqual(self.kernel.calls.count(batch), 5)
+
+    def test_unusable_batch_restarts_with_individual_listings_and_no_stale_results(self):
+        self.net.prepare(guard_blocked=True)
+        batch = ('ip', '-j', '-4', '-batch', '-')
+        single = ('ip', '-j', '-4', 'rule', 'show')
+        valid = self.kernel(batch, input=inventory._IP_HEALTH_BATCH)
+        link = next(row for row in self.kernel.links if row['ifname'] == 'wgps0')
+        mismatch = valid.replace('"ifindex": ' + str(link['ifindex']), '"ifindex": 9876')
+        self.assertNotEqual(valid, mismatch)
+
+        def runner(argv, *, input=None):
+            if argv == batch:
+                if broken is None:
+                    raise RuntimeError('unsupported option')
+                return broken
+            return self.kernel(argv, input=input)
+
+        self.net.runner = runner
+        for broken in (None, '', '[] []', '[][]{}', '[null][][]', valid + '[]', valid + 'junk',
+                       valid.rstrip()[:-1], mismatch, valid.replace('wgps0', 'other')):
+            self.net._batch_ipv4 = True
+            self.kernel.calls.clear()
+            self.assertTrue(self.net.health().ready)
+            self.assertEqual(self.net._batch_ipv4, broken == mismatch)
+            self.assertEqual(self.kernel.calls.count(('ip', '-j', '-d', 'link', 'show')), 2)
+            self.assertIn(single, self.kernel.calls)
+            self.assertIn(('ip', '-j', '-4', 'address', 'show', 'dev', 'wgps0'), self.kernel.calls)
+        self.kernel.calls.clear()
+        self.assertTrue(self.net.health().ready)
+        self.assertEqual(self.kernel.calls.count(('ip', '-j', '-d', 'link', 'show')), 1)
+        self.net._batch_ipv4 = True
+        self.kernel.fail_prefix = single
+        with self.assertRaises(network.NetworkError):
+            self.net.health()
+
+    def test_timed_out_batch_fails_once_and_ip_listings_reject_warnings(self):
+        self.net.prepare(guard_blocked=True)
+        self.kernel.calls.clear()
+
+        def runner(argv, *, input=None):
+            if '-batch' in argv:
+                return inventory.run_command(argv, input=input)
+            return self.kernel(argv, input=input)
+
+        self.net.runner = runner
+        with patch.object(inventory, 'capture', side_effect=subprocess.TimeoutExpired(['private'], 15)) as capture:
+            with self.assertRaises(network.NetworkError) as error:
+                self.net.health()
+            self.assertNotIn('private', str(error.exception))
+            self.assertEqual(capture.call_count, 1)
+            self.assertEqual(capture.call_args.kwargs['stderr_maximum'], 0)
+        self.assertEqual(self.kernel.calls, [('ip', '-j', '-d', 'link', 'show')])
+        with patch.object(inventory, 'capture', return_value='[]') as capture:
+            inventory.run_command(('ip', '-j', '-4', 'rule', 'show'))
+            self.assertEqual(capture.call_args.kwargs['stderr_maximum'], 0)
+
+    def test_ipv4_batch_decodes_adjacent_arrays_and_ignores_json_syntax_inside_strings(self):
+        rows = [[{'dst': 'default', 'dev': 'x] [\n'}], [{'priority': 0}],
+                [{'ifindex': 3, 'ifname': 'wgps0', 'addr_info': []}]]
+        text = '  ' + ''.join(json.dumps(row, indent=2) for row in rows) + '\r\n'
+        result = inventory._ipv4_health_batch(lambda argv, *, input=None: text)
+        self.assertEqual([result[k] for k in ('routes', 'rules', 'addresses')], rows)
 
     def test_cached_ruleset_listings_still_catch_a_foreign_edit_at_the_next_check(self):
         """A health check reuses nf_tables listings only while the kernel's
@@ -62,6 +148,9 @@ class CachedInventoryTests(unittest.TestCase):
 
     def test_an_unchanged_ruleset_is_analysed_once_and_a_changed_one_again(self):
         self.net.prepare(guard_blocked=True)
+        # Exercise larger listings too. Skipping their analysis cache makes
+        # unchanged, large rulesets considerably more expensive to monitor.
+        self.kernel.nft['nftables'].append({'metainfo': {'comment': 'x' * 262145}})
         network._foreign_nft.cache_clear()
         with patch('wg_program_split.network._nft_usage', wraps=network._nft_usage) as usage:
             for _ in range(3):
@@ -78,6 +167,66 @@ class CachedInventoryTests(unittest.TestCase):
                 for _ in range(2):  # An unsupported ruleset fails every check, never from a cache.
                     with self.assertRaises(network.NetworkError):
                         self.net.health()
+
+    def test_owned_table_analysis_is_private_and_profile_independent(self):
+        self.net.prepare(guard_blocked=True)
+        network._owned_nft.cache_clear()
+        with patch.object(network, '_digest', wraps=network._digest) as digest:
+            first = self.net._snapshot()['owned_nft']
+            first['comment'] = 'edited snapshot'
+            second = self.net._snapshot()['owned_nft']
+            self.assertNotEqual(first['comment'], second['comment'])
+            self.assertEqual(sum(isinstance(call.args[0], list) for call in digest.call_args_list), 1)
+            self.net.profile = replace(PROFILE, resolver='10.20.0.99')
+            self.assertIn('nft_table:wg_program_split', self.net.health().changed)
+            self.assertEqual(self.net._snapshot()['owned_nft']['sha256'], first['sha256'])
+            self.net.profile = PROFILE
+            self.assertTrue(self.net.health().ready)
+            self.kernel.nft['nftables'][-1]['rule']['expr'][0]['counter']['packets'] += 1
+            self.assertTrue(self.net.health().ready)
+            self.kernel.nft['nftables'][-1]['rule']['expr'][1] = {'accept': None}
+            self.assertIn('nft_table:wg_program_split', self.net.health().changed)
+            self.kernel.nft['nftables'].append(self.kernel.nft['nftables'][0])
+            for _ in range(2):
+                with self.assertRaisesRegex(network.NetworkError, 'ambiguous'):
+                    self.net.health()
+
+    def test_repeated_dumps_keep_checks_fresh_and_failures_are_never_cached(self):
+        self.net.prepare(guard_blocked=True)
+        inventory._cached_legacy_usage.cache_clear()
+        self.kernel.legacy = '-A OUTPUT -m mark --mark 0x20/0x20 -j CT --zone 7\n'
+        with patch.object(inventory.shutil, 'which', return_value='fixture'), \
+                patch.object(inventory, '_iptables_records', wraps=inventory._iptables_records) as parse:
+            for _ in range(2):
+                self.assertTrue(self.net.health().ready)
+            self.assertEqual(parse.call_count, 2)  # Two distinct dump texts across eight reads.
+            self.kernel.legacy = self.kernel.legacy.replace('--zone 7', '--zone 1')
+            self.assertIn('allocation:foreign', self.net.health().changed)
+            # Clearing the conflicting legacy rule must not leave a zone in
+            # the cached nftables result for the very same listing.
+            self.kernel.legacy = ''
+            self.assertTrue(self.net.health().ready)
+            self.kernel.legacy = '-A OUTPUT -m mark --mark 0x1000000/0x1000000 -j CT --zone 7\n'
+            self.assertIn('allocation:foreign', self.net.health().changed)
+            for bad in ('-A OUTPUT -j CT --zone 65536', '-A OUTPUT -j UNKNOWN', '-A OUTPUT "open'):
+                self.kernel.legacy = bad
+                before = parse.call_count
+                for _ in range(2):
+                    with self.assertRaises(network.NetworkError):
+                        self.net.health()
+                self.assertEqual(parse.call_count, before + 2)
+
+    def test_combined_legacy_scan_preserves_quotes_tables_and_memory_bound(self):
+        text = ('*mangle\n:CT - [0:0]\n-A OUTPUT -j CT\n'
+                '*raw\n-A OUTPUT -m comment --comment "ignore\n--zone 9" '
+                '-m mark --mark 0x20/0x20 -j CT --zone-orig 4 --zone-reply 5\nCOMMIT\n')
+        self.assertEqual(inventory._legacy_usage(text), (0x20, frozenset({4, 5})))
+        self.assertIsInstance(inventory._legacy_usage(text)[1], frozenset)
+        with patch.object(inventory, '_iptables_records', wraps=inventory._iptables_records) as parse:
+            for _ in range(2):
+                self.assertEqual(inventory._legacy_usage('#' + 'x' * 262144 + '\n' + text),
+                                 (0x20, frozenset({4, 5})))
+            self.assertEqual(parse.call_count, 2)
 
 
 def rules(name, flags=None):

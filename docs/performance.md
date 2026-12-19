@@ -711,3 +711,207 @@ There is no new bulk-throughput or direct-versus-disabled A/B claim for the
 tray update. Ordinary direct traffic still incurs the documented split-DNS
 behavior, including the cache tradeoff; selected payload still pays the cost
 of encryption and its provider path.
+
+## December 19, 2026
+
+Compared the source at `e834739` (v0.6.4) with the local candidate on a busy
+Windows workstation and its WSL environment. The installed software stayed in
+place during these isolated tests. The table gives medians across paired
+rounds. The order alternated between baseline first and candidate first.
+
+| Operation | Baseline | Candidate | Statistic per round |
+| --- | ---: | ---: | --- |
+| Windows UDP and TCP ownership plus TCP connect | 268.23 ms | 1.97 ms | Mean elapsed |
+| Windows physical default selection | 56.51 ms | 46.76 ms | Mean elapsed |
+| Windows active stack check | 2.56 ms | 1.45 ms | Mean elapsed |
+| Windows controller file checks | 1.045 ms | 0.465 ms | Mean elapsed |
+| Windows serial UDP dispatch | 1.138 ms | 0.579 ms | p50 elapsed |
+| Windows serial UDP dispatch | 1.640 ms | 0.954 ms | p99 elapsed |
+| Windows private memory added by 32 waiting exchanges | 3,204 KiB | 1,194 KiB | Increase from idle fixture |
+| Windows DNS event processing | 9.11 µs | 5.59 µs | Mean elapsed |
+| Windows idle listener and reloader polls | 48 | 0 | Timeouts in four seconds |
+| Linux health with identical rules | 1.873 ms | 0.295 ms | Mean process CPU |
+| Linux health with rules edited every time | 3.640 ms | 3.314 ms | Mean process CPU |
+| Linux IPv4 listings | 4.750 ms | 1.748 ms | Mean CPU including children |
+| Linux IPv4 listings | 4.595 ms | 1.867 ms | Mean elapsed |
+
+These measurements isolate the operations below. They do not measure live ETW
+delivery, production idle CPU, game latency or tunnel throughput.
+
+### Windows checks
+
+`tests/Measure-WindowsChecks.ps1` runs in a fresh Windows PowerShell process
+with `-BaselineRoot` pointing to a trusted v0.6.4 source tree. It warms each
+check before six pairs of rounds. UDP and TCP sockets use temporary loopback
+ports. The file test uses the enabled marker, stopped marker and initial
+recovery policy check in a temporary directory. It never invokes recovery.
+`-IncludeRunningStack` adds read-only default-route selection and stack checks
+with temporary state files and the existing service and NRPT rule. Each round
+measures three socket checks, fifty file checks, three route selections and
+forty stack checks. All four improved in every pair. Timings exclude startup
+compilation, DNS probes and the rest of the health cycle.
+
+### Windows dispatcher
+
+- `tests/native/udp-dispatch-benchmark.cpp` uses temporary loopback ports for
+  both the client and the upstream, synthetic direct hints, immediate ordering
+  checks and a log sink that discards output. Timing starts at dispatch after
+  receipt and ends at the client reply. Each of eight rounds per version had
+  20 warm-ups followed by 1,000 checked answers. All 16,000 measured answers
+  matched. Total process CPU across the measured batches, including the test
+  resolver, fell from 9.69 s to 4.88 s. CPU, p50 and p99 improved in every pair.
+- Before the upstream UDP change, worker reuse and buffer changes alone
+  brought median dispatch time from 1.384 ms to 1.192 ms. In three separate
+  1,000-query profiling runs, the upstream `bind` and UDP `connect` calls
+  accounted for about 80% of process cycles. The dispatcher now retains
+  the explicit source bind and checks the sender of each datagram itself.
+  A separate eight-pair run before the last shutdown change measured
+  1.209 to 0.606 ms at p50 and 1.910 to 1.238 ms at p99. All measured
+  replies matched. Latency varies under load.
+- With `--waiting`, a fresh process starts 32 upstream UDP exchanges against a
+  silent loopback socket. It measures private bytes before launching threads
+  and again after receiving all 32 requests while all exchanges are still
+  waiting. The table shows the median increase over six alternating pairs.
+  The buffer now grows only after the socket becomes readable.
+  [Winsock FIONREAD](https://learn.microsoft.com/en-us/windows/win32/winsock/winsock-ioctls)
+  can count multiple queued datagrams, so the dispatcher uses it as an upper
+  bound, caps the allocation at 65,535 bytes and takes the reply length from
+  `recvfrom`. An unavailable size falls back to the full buffer.
+- `tests/native/dns-event-benchmark.cpp` uses the local TDH provider schema
+  with synthetic query events and a cached process image. Eight rounds per
+  version each timed 16,384 events in batches of 64. Timing includes decoding,
+  process identity lookup, hint insertion and log submission. The test
+  verifies each log line and checks the selected route between batches.
+  Processing time fell in all eight pairs. The fixture starts no ETW session.
+- `tests/native/dispatcher-idle-benchmark.cpp` compares the original polling
+  behavior through the current fallback with event waits. Four pairs of
+  four-second samples recorded 47–48 timeouts with polling and zero with
+  events. The fixture includes just the UDP listener, TCP acceptor and
+  reload thread. The production ETW flusher retains its loss checks.
+  The dispatcher can retain two sleeping workers after handling traffic.
+
+### Linux inventory
+
+- `PYTHONPATH=src/linux python3 tests/linux/benchmark_inventory.py` times
+  `Network.health()` against a simulated kernel with 300 additional nftables
+  rules and 100 iptables rules. Use the same script and set `PYTHONPATH` to
+  the corresponding source tree for each version. Each of six rounds per
+  version runs 30 checks per workload and verifies every health result.
+  The changing case edits both listings. Command execution and real kernel
+  response times are outside this measurement. The controller keeps one
+  exact listing key for each nftables analysis and at most four small
+  iptables dumps.
+- `PYTHONPATH=src/linux python3 tests/linux/benchmark_ip_batch.py` compares
+  three separate read-only `ip` calls against a single batch on WSL with
+  iproute2 6.19.0. It reads all IPv4 routes and rules and uses loopback for
+  the address listing. All 200 timed results per method matched across
+  eight pairs. Both elapsed time and CPU improved in every pair. In the
+  supported health path, five `ip` launches become three per observation.
+  Both observations around the readiness probe still run. The totals
+  exclude other commands, the probe and all network mutations.
+
+### Reproduce the Windows dispatcher measurements
+
+Build from WSL with `BASELINE_ROOT` set to the absolute path of the baseline
+source tree. Use the same harness for both revisions. The baseline builds
+supply the old ingress loop and field decoding where necessary.
+
+```bash
+mkdir -p build
+flags=(-std=c++20 -Wall -Wextra -Werror -fstack-usage -O2 -static -municode)
+baseline="-DBENCH_SOURCE=\"${BASELINE_ROOT:?}/src/native/dns-dispatcher.cpp\""
+source_file=tests/native/udp-dispatch-benchmark.cpp
+x86_64-w64-mingw32-g++ "${flags[@]}" "$source_file" -o build/udp-candidate.exe -lws2_32 -ltdh -lpsapi
+x86_64-w64-mingw32-g++ "${flags[@]}" "$source_file" -DWGPS_BASELINE_064 "$baseline" \
+    -o build/udp-baseline.exe -lws2_32 -ltdh -lpsapi
+source_file=tests/native/dns-event-benchmark.cpp
+x86_64-w64-mingw32-g++ "${flags[@]}" "$source_file" -o build/event-candidate.exe -lws2_32 -ltdh
+x86_64-w64-mingw32-g++ "${flags[@]}" "$source_file" -DWGPS_BEFORE_EVENT_OPT "$baseline" \
+    -o build/event-baseline.exe -lws2_32 -ltdh
+x86_64-w64-mingw32-g++ "${flags[@]}" tests/native/dispatcher-idle-benchmark.cpp \
+    -o build/dispatcher-idle.exe -lws2_32 -ltdh
+./build/udp-baseline.exe 1000
+./build/udp-candidate.exe 1000
+./build/udp-baseline.exe --waiting
+./build/udp-candidate.exe --waiting
+./build/event-baseline.exe
+./build/event-candidate.exe
+./build/dispatcher-idle.exe
+```
+
+The UDP binaries print the query count, process CPU in milliseconds, then p50
+and p99 elapsed time in microseconds. With `--waiting`, the columns are the
+worker count, starting and waiting private bytes, and the difference in KiB.
+The event binaries print event count and mean microseconds per event. The
+idle benchmark prints the wait mode, timeout count, process cycles and
+elapsed milliseconds from the stop request to joining all three threads.
+
+### Windows supervisor heartbeat
+
+The supervisor sends a local DNS question once per second. To isolate the
+cost of socket setup, the following benchmark runs the same code and checks
+the same reply in both modes. One mode closes the socket before each query.
+The other keeps it open between successful replies. The responder binds an
+ephemeral loopback port and starts no system service.
+
+```bash
+mkdir -p build
+x86_64-w64-mingw32-g++ -std=c++20 -Wall -Wextra -Werror -O2 -static -municode \
+    tests/native/heartbeat-benchmark.cpp -o build/heartbeat-benchmark.exe -lws2_32
+./build/heartbeat-benchmark.exe
+```
+
+Each line gives the round, mode, measured replies, calling thread cycles per
+check and elapsed microseconds per check. Eight pairs alternated the order of
+the two modes. Every batch had one warm-up and 200 measured replies. All
+3,200 measured replies matched. The median of the batch means fell from
+3,617,825 to 50,139 cycles and from 880 to 23 µs. This measures back-to-back
+probes. It excludes the rest of the supervisor loop and the responder's CPU.
+
+In a separate check, each iteration checked the supervision and suspension
+markers, read the status and PID four times and ran one probe. The old probe used
+its original code with the port set to the temporary responder's port. Both
+versions used the same files on NTFS. Across eight alternating pairs of 120
+iterations per mode, the median calling thread cycles per iteration fell
+from 6.21 million to 2.68 million. This excludes the normal quarter-second
+waits, child lifecycle and repairs.
+
+### Windows deployment checks
+
+The local update replaced the controller host, the DNS dispatcher and four
+PowerShell scripts. Before and after the service restart the checks verified
+five exact heartbeat replies, the application filters, the NRPT rule, ETW
+attribution and both DNS paths. The old and new builds each passed 24 timed
+Windows DNS Client lookups after three warm-ups. Each requested an IPv4
+record for `example.com` with cache and hosts-file lookup disabled. Requests
+were spaced 350 ms apart. Dispatcher logs showed all 27 lookups from each
+unlisted client on the direct path.
+
+| Live check | Before | After |
+| --- | ---: | ---: |
+| Windows DNS Client p50 | 7.52 ms | 7.69 ms |
+| Windows DNS Client p95 | 9.01 ms | 9.06 ms |
+| Periodic dispatcher validation, median | 452.5 ms | 202.5 ms |
+| Five processes, CPU as a share of one core | 0.669% | 0.703% |
+| Five processes, private MiB at the end of each sample | 348.6, 360.0 | 363.0, 363.5 |
+
+Each build had two observation windows of about 94.5 seconds, each covering
+three periodic validations. Validation time comes from the controller log.
+For each window, the service host, PowerShell controller, validation worker,
+dispatcher and tunnel host retained their process IDs and creation times.
+CPU is the sum of changes in `Win32_Process` user and kernel times divided by
+the combined elapsed time. The individual windows measured 0.677% and 0.661%
+before activation, then 0.810% and 0.595% afterwards. Short-lived helpers,
+drivers and work in other processes are outside the sample. Background load
+varied and activation restarted the processes. The measurements show faster
+validation, with no demonstrated improvement in overall CPU or memory use.
+
+The DNS Client measurements include the resolver and network. They show no
+end-to-end speedup. An unbound 256 KiB HTTPS download used the physical
+source and a second download bound to the tunnel used its address. Both returned HTTP 200
+and the expected byte count on each build.
+
+After activation, an included Firefox executable with a temporary profile
+using Windows DNS loaded a public page. Its IPv4 DNS queries for the page
+went to the tunnel, and the sampled HTTPS connections used the tunnel source.
+These checks do not measure game latency or maximum throughput.

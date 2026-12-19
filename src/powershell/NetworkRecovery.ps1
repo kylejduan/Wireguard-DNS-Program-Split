@@ -276,7 +276,7 @@ function Invoke-ProgramSplitPhysicalRecovery {
 
 function Test-ProgramSplitPhysicalRecovery {
     param([string] $Root)
-    if(-not [IO.File]::Exists((Join-Path $Root 'config\network-recovery.json'))){return}
+    if(-not [IO.File]::Exists([IO.Path]::Combine($Root, 'config\network-recovery.json'))){return}
     try {
         if(-not ('ProgramSplit.PhysicalNetwork' -as [type])){. (Join-Path $PSScriptRoot 'PhysicalNetwork.ps1')}
         $nowTick=[ProgramSplit.PhysicalNetwork]::GetTickCount64()/1000.0

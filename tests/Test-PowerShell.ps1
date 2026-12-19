@@ -525,7 +525,7 @@ try {
         $dispatcherValidateStart, $dispatcherValidateEnd - $dispatcherValidateStart)
     $dispatcherStartSource = $dispatcherScriptSource.Substring(
         $dispatcherScriptSource.IndexOf('# Start: the identity record'))
-    Assert-True ($dispatcherValidateSource -match 'Get-NetUDPEndpoint' -and
+    Assert-True ($dispatcherValidateSource -match 'Test-ProgramSplitOwnedUdpEndpoint -ProcessId \$process\.Id' -and
         $dispatcherValidateSource -match 'Test-ProgramSplitOwnedTcpListener -ProcessId \$process\.Id' -and
         $commonSource -match '(?s)function Test-ProgramSplitOwnedTcpListener.*?Get-NetTCPConnection.*?OwningProcess -eq \$ProcessId') `
         'dispatcher health validation retains independent socket ownership checks'

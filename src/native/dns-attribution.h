@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Private implementation fragment of dns-dispatcher.cpp.
+// All values here are integral and fit in 21 decimal characters with sign.
+template<class Integer>
+void appendDecimal(std::wstring& text, Integer value) {
+    char digits[32];
+    const auto end = std::to_chars(digits, digits + sizeof(digits), value).ptr;
+    for (auto current = digits; current != end; ++current) text.push_back(*current);
+}
+
 class Hints {
 public:
     static constexpr size_t kMaxHints = 4096;
@@ -31,35 +39,53 @@ public:
 
     void stopImageResolution() { if (images_) images_->cancel(); }
 
-    void add(const std::wstring& name, uint16_t type, DWORD pid, long long eventQpc,
+    void add(std::wstring name, uint16_t type, DWORD pid, long long eventQpc,
              long long deliveryMilliseconds, USHORT eventId) {
         const auto started = std::chrono::steady_clock::now();
         const auto identity = images_ ? images_->identify(pid) : wgps::ImageResolver::Result{};
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - started).count();
-        const std::wstring path = lower(identity.path);
+        const auto& path = identity.path;
+        const auto length = name.size();
+        const auto normalized = normalizeName(std::move(name));
+        // Use the same inclusion snapshot for the decision and its diagnostic.
         const bool selected = !path.empty() && isIncluded(path);
-        addResolved(name, type, path);
-        logLine(L"HINT " + normalizeName(name) + L" type=" + std::to_wstring(type) +
-                L" pid=" + std::to_wstring(pid) + L" selected=" +
-                std::to_wstring(selected ? 1 : 0) + L" delivery=" +
-                std::to_wstring(deliveryMilliseconds) + L"ms event=" + std::to_wstring(eventId) +
-                L" event-qpc=" + std::to_wstring(eventQpc) + L" identity=" +
-                (identity.status == wgps::ImageResolver::Status::Known ? L"known" :
-                 identity.status == wgps::ImageResolver::Status::Pending ? L"pending" : L"none") +
-                L" resolve=" + std::to_wstring(elapsed) + L"us path=" + path);
+        recordHint(normalized, type, length, !path.empty(), selected);
+        std::wstring line;
+        line.reserve(192 + normalized.size() + path.size());
+        line.append(L"HINT ").append(normalized).append(L" type=");
+        appendDecimal(line, type);
+        line.append(L" pid=");
+        appendDecimal(line, pid);
+        line.append(selected ? L" selected=1 delivery=" : L" selected=0 delivery=");
+        appendDecimal(line, deliveryMilliseconds);
+        line.append(L"ms event=");
+        appendDecimal(line, eventId);
+        line.append(L" event-qpc=");
+        appendDecimal(line, eventQpc);
+        line.append(L" identity=").append(identity.status == wgps::ImageResolver::Status::Known ? L"known" :
+                 identity.status == wgps::ImageResolver::Status::Pending ? L"pending" : L"none");
+        line.append(L" resolve=");
+        appendDecimal(line, elapsed);
+        line.append(L"us path=").append(path);
+        logLine(std::move(line));
     }
 
     bool addResolved(const std::wstring& name, uint16_t type, const std::wstring& path) {
-        const bool selected = !path.empty() && isIncluded(lower(path));
-        const auto key = makeKey(name, type);
+        return recordHint(normalizeName(name), type, name.size(), !path.empty(),
+                          !path.empty() && isIncluded(lower(path)));
+    }
+
+private:
+    bool recordHint(const std::wstring& normalized, uint16_t type, size_t rawLength, bool known, bool selected) {
+        const auto key = normalizedKey(normalized, type);
         {
             std::lock_guard lock(mutex_);
             const auto now = std::chrono::steady_clock::now();
             expire(now);
             // Losing even one selected hint makes subsequent same-name direct hints unsafe.
             // Refuse forwarding during a full attribution lifetime after any dropped event.
-            if (name.size() > 253 || (hints_.size() >= kMaxHints && !hints_.contains(key))) {
+            if (rawLength > 253 || (hints_.size() >= kMaxHints && !hints_.contains(key))) {
                 overloadedUntil_ = now + std::chrono::seconds(10);
                 return false;
             }
@@ -69,16 +95,17 @@ public:
             pending.generation = ++generations_;
             pending.selected = pending.selected || selected;
             pending.tunnel = pending.tunnel || selected;
-            pending.direct = pending.direct || (!path.empty() && !selected);
+            pending.direct = pending.direct || (known && !selected);
             // A process that exited before its event was read may have been a selected one. No direct route
             // or direct answer for the name until this event's attribution lifetime ends; tunnel evidence
             // still routes to the tunnel.
-            if (path.empty()) pending.unknownUntil = now + std::chrono::seconds(10);
+            if (!known) pending.unknownUntil = now + std::chrono::seconds(10);
             pending.expires = std::max(pending.expires, now + std::chrono::seconds(10));
         }
         return true;
     }
 
+public:
     // ETW dropped events or buffers: a selected hint may be among them. Forget every entry without
     // tunnel evidence and refuse direct routes for a full attribution lifetime, so neither an earlier
     // nor a later same-name direct hint can stand in for the lost one. Tunnel decisions continue.
@@ -107,20 +134,12 @@ public:
     // The consumer processed the sentinel carrying this sequence, and so every event logged before it.
     // Sequences are assigned before their sentinels are written, so a later one covers every earlier one.
     void sentinelProcessed(unsigned long long sequence) {
-        {
-            std::lock_guard lock(mutex_);
-            processed_ = std::max(processed_, sequence);
-        }
-        changed_.notify_all();
+        advance(processed_, checked_, sequence);
     }
 
     // A flush that started once this sequence had been assigned has checked the session for lost events.
     void flushChecked(unsigned long long sequence) {
-        {
-            std::lock_guard lock(mutex_);
-            checked_ = std::max(checked_, sequence);
-        }
-        changed_.notify_all();
+        advance(checked_, processed_, sequence);
     }
 
     unsigned long long lastSequence() const { return sequence_.load(); }
@@ -165,8 +184,9 @@ public:
     // The exchange decided on generation's evidence was answered. Evidence that arrived meanwhile is not
     // finalized by it: the entry stays unanswered, so that evidence is decided on by its own packet.
     void complete(const std::wstring& name, uint16_t type, unsigned long long generation = kLatestGeneration) {
+        const auto key = makeKey(name, type);
         std::lock_guard lock(mutex_);
-        auto found = hints_.find(makeKey(name, type));
+        auto found = hints_.find(key);
         if (found == hints_.end()) return;
         auto& pending = found->second;
         const auto now = std::chrono::steady_clock::now();
@@ -198,6 +218,19 @@ private:
         std::chrono::steady_clock::time_point answeredAt{};
         std::chrono::steady_clock::time_point selectedAnsweredAt{};
     };
+
+    // A waiter needs both progress markers. Only advancing the smaller
+    // marker can make a new sequence eligible, in either delivery order.
+    void advance(unsigned long long& marker, const unsigned long long& other, unsigned long long sequence) {
+        bool wake;
+        {
+            std::lock_guard lock(mutex_);
+            if (sequence <= marker) return;
+            wake = marker < other;
+            marker = sequence;
+        }
+        if (wake) changed_.notify_all();
+    }
 
     // Waits until every event logged before the call has been processed and checked for loss, or the barrier
     // timeout passes. Called and returns with the lock held.
@@ -290,8 +323,16 @@ private:
         pending = next;
     }
 
+    static std::wstring normalizedKey(const std::wstring& normalized, uint16_t type) {
+        std::wstring key;
+        key.reserve(normalized.size() + 6);
+        key.append(normalized).push_back(L'#');
+        appendDecimal(key, type);
+        return key;
+    }
+
     static std::wstring makeKey(const std::wstring& name, uint16_t type) {
-        return normalizeName(name) + L"#" + std::to_wstring(type);
+        return normalizedKey(normalizeName(name), type);
     }
 
     void expire(std::chrono::steady_clock::time_point now) {

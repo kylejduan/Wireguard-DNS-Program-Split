@@ -68,6 +68,12 @@ class Kernel:
             raise RuntimeError('injected output with PrivateKey=' + PRIVATE)
         if argv == ('ip', '-j', '-d', 'link', 'show'):
             return json.dumps(self.links)
+        if argv == ('ip', '-j', '-4', '-batch', '-'):
+            if input != 'route show table all\nrule show\naddress show dev wgps0\n':
+                raise AssertionError('unexpected batch')
+            link = next(row for row in self.links if row.get('ifname') == 'wgps0')
+            address = {'ifindex': link['ifindex'], 'ifname': 'wgps0', 'addr_info': self.addresses}
+            return '\n'.join(json.dumps(rows) for rows in (self.routes, self.rules, [address])) + '\n'
         if argv == ('ip', '-j', '-4', 'rule', 'show'):
             return json.dumps(self.rules)
         if argv == ('ip', '-j', '-6', 'rule', 'show'):

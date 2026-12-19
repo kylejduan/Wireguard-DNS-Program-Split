@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cwctype>
 #include <functional>
 #include <list>
 #include <memory>
@@ -15,6 +16,11 @@
 #include <unordered_map>
 
 namespace wgps {
+inline std::wstring lower(std::wstring value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) { return std::towlower(c); });
+    return value;
+}
+
 // Canonical image resolution can enter a filesystem or AV minifilter. Keep it
 // off the ETW consumer and never wait indefinitely for it. A late result only
 // populates this cache; it cannot amend a DNS hint or shorten its quarantine.
@@ -56,12 +62,15 @@ public:
 
     // Nonblocking: wake the consumer's current wait and stop accepting work
     // before an ETW trace drains its remaining records during shutdown.
-    void cancel() noexcept { if (state_->stop) SetEvent(state_->stop); }
+    void cancel() noexcept {
+        cancelled_ = true;
+        if (state_->stop) SetEvent(state_->stop);
+    }
 
     // Single consumer. Only this thread accesses cache_/recent_. The pool mutex
     // protects slots only; a worker never holds it during resolution or CloseHandle.
     Result identify(DWORD pid) {
-        if (WaitForSingleObject(state_->stop, 0) == WAIT_OBJECT_0) return {};
+        if (cancelled_) return {};
         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (!process) return {};
         FILETIME created{}, exited{}, kernel{}, user{};
@@ -76,10 +85,10 @@ public:
     // refusals. Exposed for deterministic lifetime/PID-reuse failure injection.
     Result identifyPinned(Key key, HANDLE process) {
         struct Close { HANDLE value; ~Close() { if (value) CloseHandle(value); } } owned{process};
-        if (!count_ || !process || WaitForSingleObject(state_->stop, 0) == WAIT_OBJECT_0) return {};
+        if (!count_ || !process || cancelled_) return {};
         const ULONGLONG now = GetTickCount64();
         harvest();
-        if (auto hit = cached(key, now)) return *hit;
+        if (auto hit = cached(key, now)) return std::move(*hit);
         HANDLE done{};
         ULONGLONG submitted{};
         {
@@ -128,9 +137,9 @@ public:
             WaitForMultipleObjects(2, waits, FALSE, allowance);
             waited_ += std::chrono::steady_clock::now() - beforeWait;
         }
-        if (WaitForSingleObject(state_->stop, 0) == WAIT_OBJECT_0) return {};
+        if (cancelled_) return {};
         harvest();
-        if (auto hit = cached(key, GetTickCount64())) return *hit;
+        if (auto hit = cached(key, GetTickCount64())) return std::move(*hit);
         return {{}, Status::Pending};
     }
 
@@ -160,6 +169,7 @@ private:
         HANDLE stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
         HANDLE work{CreateSemaphoreW(nullptr, 0, static_cast<LONG>(kSlots), nullptr)};
         std::mutex mutex;
+        std::atomic_bool completed{};
         std::array<Job, kSlots> jobs;
     };
     struct Hash {
@@ -182,7 +192,11 @@ private:
         return found->second.result;
     }
     void harvest() {
+        // Only the consumer drains completions. A cache hit needs no pool
+        // lock or slot scan when no worker has published a result.
+        if (!state_->completed) return;
         std::lock_guard lock(state_->mutex);
+        state_->completed = false;
         for (auto& job : state_->jobs) {
             if (job.phase != Phase::Done) continue;
             if (cache_.size() >= kCacheEntries) { cache_.erase(recent_.back()); recent_.pop_back(); }
@@ -213,19 +227,22 @@ private:
                 job->started = GetTickCount64();
             }
             std::wstring path;
-            try { path = state->resolve(job->process); } catch (...) {}
+            // Cache the normalized image, never its inclusion decision.
+            try { path = lower(state->resolve(job->process)); } catch (...) {}
             CloseHandle(job->process);
             {
                 std::lock_guard lock(state->mutex);
                 job->process = nullptr;
                 job->path = std::move(path);
                 job->phase = Phase::Done;
+                state->completed = true;
                 SetEvent(job->done);
             }
         }
         return 0;
     }
     std::shared_ptr<State> state_;
+    std::atomic_bool cancelled_{};
     std::array<HANDLE, kWorkers> threads_{};
     unsigned count_{};
     DWORD wait_;

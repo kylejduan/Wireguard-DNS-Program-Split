@@ -46,7 +46,7 @@ def stream(argv, consume, *, input=None, timeout=30, stderr_maximum=1024 * 1024)
                 while ready.get_map():
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not (events := ready.select(remaining)):
-                        raise subprocess.SubprocessError('native command timed out')
+                        raise subprocess.TimeoutExpired('native command', timeout)
                     for key, _ in events:
                         pipe = key.fileobj
                         if pipe is process.stdin:

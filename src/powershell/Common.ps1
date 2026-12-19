@@ -7,14 +7,9 @@ function Assert-ProgramSplit64BitPowerShell {
     }
 }
 
-function Test-ProgramSplitProcessPath {
-    param([int] $ProcessId, [Parameter(Mandatory)] [string] $ExpectedPath)
-
-    if ($ProcessId -le 0) { return $false }
-    if (-not ('WireGuardProgramSplit.ProcessIdentity' -as [type])) {
-        # Process.MainModule enumerates modules. This read-only check needs only the
-        # image name; pin the process handle while querying it, without caching PIDs.
-        Add-Type -TypeDefinition @'
+function Initialize-ProgramSplitOwnership {
+    # Compile both read-only queries together once in a new validation process.
+    Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -29,6 +24,7 @@ namespace WireGuardProgramSplit {
         private static extern bool CloseHandle(IntPtr handle);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+        // Pin the process while querying its name, without enumerating modules or caching PIDs.
         public static bool Matches(int pid, string expected) {
             IntPtr process = OpenProcess(0x1000, false, pid); // QUERY_LIMITED_INFORMATION
             if (process == IntPtr.Zero) return false;
@@ -42,8 +38,45 @@ namespace WireGuardProgramSplit {
             } finally { CloseHandle(process); }
         }
     }
+    public static class LoopbackOwner {
+        [DllImport("iphlpapi.dll")]
+        static extern int GetExtendedTcpTable([Out] uint[] data, ref int size, bool sort, int af, int kind, int reserved);
+        [DllImport("iphlpapi.dll")]
+        static extern int GetExtendedUdpTable([Out] uint[] data, ref int size, bool sort, int af, int kind, int reserved);
+        public static bool? Match(int pid, int port, bool tcp) {
+            // MIB_TCPROW_OWNER_PID and MIB_UDPROW_OWNER_PID contain only DWORDs.
+            // Ask for listeners only. TCP state and the unused remote tuple are unreliable.
+            const int AF_INET = 2, TCP_TABLE_OWNER_PID_LISTENER = 3, UDP_TABLE_OWNER_PID = 1;
+            int width = tcp ? 6 : 3, size = 4096;
+            uint wirePort = (uint)((port >> 8) | ((port & 255) << 8));
+            for (int attempt = 0; attempt < 4 && size >= 4 && size <= 16777216; ++attempt) {
+                var data = new uint[(size + 3) / 4];
+                int status = tcp
+                    ? GetExtendedTcpTable(data, ref size, false, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
+                    : GetExtendedUdpTable(data, ref size, false, AF_INET, UDP_TABLE_OWNER_PID, 0);
+                if (status == 122) continue; // ERROR_INSUFFICIENT_BUFFER during socket churn
+                if (status != 0 || size < 4 || size > data.Length * 4 || data[0] > (size / 4 - 1) / width)
+                    return null;
+                for (int row = 0, i = 1; row < data[0]; ++row, i += width) {
+                    int addr = tcp ? i + 1 : i;
+                    if (data[i + width - 1] == pid && data[addr] == 0x0100007f &&
+                        (data[addr + 1] & 0xffff) == wirePort) return true;
+                }
+                return false;
+            }
+            return null;
+        }
+    }
 }
 '@
+}
+
+function Test-ProgramSplitProcessPath {
+    param([int] $ProcessId, [Parameter(Mandatory)] [string] $ExpectedPath)
+
+    if ($ProcessId -le 0) { return $false }
+    if (-not ('WireGuardProgramSplit.ProcessIdentity' -as [type])) {
+        Initialize-ProgramSplitOwnership
     }
     return [WireGuardProgramSplit.ProcessIdentity]::Matches($ProcessId, $ExpectedPath)
 }
@@ -329,6 +362,23 @@ function Test-ProgramSplitDispatcherAnswers {
     } catch { return $false } finally { $client.Dispose() }
 }
 
+function Get-ProgramSplitLoopbackOwnerMatch {
+    # Query a fresh IPv4 owner table. Only an unavailable snapshot falls back to CIM.
+    param([int] $ProcessId, [int] $Port, [switch] $Tcp)
+    if ($ProcessId -le 0) { return $false }
+    try {
+        if (-not ('WireGuardProgramSplit.ProcessIdentity' -as [type])) { Initialize-ProgramSplitOwnership }
+        return [WireGuardProgramSplit.LoopbackOwner]::Match($ProcessId, $Port, $Tcp.IsPresent)
+    } catch { return $null }
+}
+
+function Test-ProgramSplitOwnedUdpEndpoint([int] $ProcessId, [int] $Port = 53) {
+    $match = Get-ProgramSplitLoopbackOwnerMatch -ProcessId $ProcessId -Port $Port
+    if ($null -ne $match) { return $match }
+    return [bool](Get-NetUDPEndpoint -LocalAddress '127.0.0.1' -LocalPort $Port -ErrorAction SilentlyContinue |
+        Where-Object { $_.OwningProcess -eq $ProcessId })
+}
+
 function Test-ProgramSplitOwnedTcpListener {
     # Some Windows builds report State=0 even for a listener accepting connections.
     # Retain the exact endpoint/process ownership check, then verify listening with a
@@ -342,8 +392,11 @@ function Test-ProgramSplitOwnedTcpListener {
     $client = $null
     $pending = $null
     try {
-        $endpoint = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -ErrorAction Stop |
-            Where-Object { $_.OwningProcess -eq $ProcessId -and $_.RemoteAddress -eq '0.0.0.0' -and $_.RemotePort -eq 0 }
+        $endpoint = Get-ProgramSplitLoopbackOwnerMatch -ProcessId $ProcessId -Port $Port -Tcp
+        if ($null -eq $endpoint) {
+            $endpoint = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $Port -ErrorAction Stop |
+                Where-Object { $_.OwningProcess -eq $ProcessId -and $_.RemoteAddress -eq '0.0.0.0' -and $_.RemotePort -eq 0 }
+        }
         if (-not $endpoint) { return $false }
         $client = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
         $pending = $client.BeginConnect([Net.IPAddress]::Loopback, $Port, $null, $null)
@@ -367,8 +420,7 @@ function Test-ProgramSplitDispatcherReady {
     if (-not (Test-ProgramSplitProcessPath -ProcessId $managedPid -ExpectedPath (Join-Path $Root 'bin\dns-dispatcher.exe'))) {
         return $false
     }
-    if (-not (Get-NetUDPEndpoint -LocalAddress '127.0.0.1' -LocalPort 53 -ErrorAction SilentlyContinue |
-        Where-Object { $_.OwningProcess -eq $managedPid })) { return $false }
+    if (-not (Test-ProgramSplitOwnedUdpEndpoint -ProcessId $managedPid)) { return $false }
     return Test-ProgramSplitDispatcherAnswers
 }
 
@@ -450,9 +502,8 @@ function Assert-ProgramSplitInstallNamesAvailable {
 function Clear-ProgramSplitStoppedMarker {
     param([Parameter(Mandatory)] [string] $Path)
 
-    if (Test-Path -LiteralPath $Path) {
-        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
-    }
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
     if (Test-Path -LiteralPath $Path) {
         throw 'The stale controller stopped acknowledgement could not be cleared.'
     }
@@ -741,9 +792,10 @@ function Get-ProgramSplitPhysicalDefault {
 
     $candidates = foreach ($route in Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' `
         -PolicyStore ActiveStore -ErrorAction Stop) {
+        if ($route.InterfaceAlias -eq $AdapterName) { continue }
         $interface = Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex $route.InterfaceIndex `
             -ErrorAction SilentlyContinue
-        if ($interface -and $interface.ConnectionState -eq 'Connected' -and $route.InterfaceAlias -ne $AdapterName) {
+        if ($interface -and $interface.ConnectionState -eq 'Connected') {
             [pscustomobject]@{
                 Route = $route
                 EffectiveMetric = [int64] $route.RouteMetric + [int64] $interface.InterfaceMetric

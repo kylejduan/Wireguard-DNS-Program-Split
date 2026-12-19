@@ -12,8 +12,8 @@ from .config import Profile
 from .errors import NetworkError  # noqa: F401
 from .inventory import (  # noqa: F401  (re-exported for callers and tests)
     _BUILTIN_TABLES, _IPTABLES_DUMPS, _OPAQUE_MARK_EXTENSIONS, _TABLE_DIRS, _TABLE_FILES,
-    _TOOL_PATH, _call, _has_mark, _iptables_dumps, _json, _legacy_mask, _legacy_zones,
-    _named_tables, _nft_usage, _opaque_marks, _require_mark_visibility, _split_mark,
+    _TOOL_PATH, _call, _has_mark, _iptables_dumps, _ipv4_health_batch, _json, _legacy_mask, _legacy_zones,
+    _legacy_usage, _named_tables, _nft_usage, _opaque_marks, _require_mark_visibility, _split_mark,
     TableNames, _table, _u32, _wireguard_state, conntrack_zones, run_command,
 )
 from .firewall import Firewall
@@ -113,8 +113,9 @@ def _inspect(profile, *, runner, require_underlay):
     dumps = _iptables_dumps(runner)
     _require_mark_visibility(nft['nftables'], dumps)
     for text in dumps.values():
-        used |= _legacy_mask(text)
-        zones |= _legacy_zones(text)
+        claims, assigned = _legacy_usage(text)
+        used |= claims
+        zones |= assigned
     zones |= conntrack_zones(runner)
     underlay, mtu = _underlay(profile, links, runner) if require_underlay else ('', 0)
     return Inventory(used, frozenset(tables), frozenset(priorities), frozenset(zones), underlay, mtu)
@@ -189,7 +190,32 @@ def _stable_nft(value):
     return value
 
 
-@functools.lru_cache(maxsize=4)
+@functools.lru_cache(maxsize=1)
+def _owned_nft(text, name):
+    """Compute owned state independently of foreign rule support during teardown."""
+    entries = json.loads(text)['nftables']
+    if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+        raise NetworkError('incomplete live network inventory')
+    selected = []
+    table = None
+    for entry in entries:
+        for kind, item in entry.items():
+            if not isinstance(item, dict) or item.get('family') != 'inet':
+                continue
+            if ((kind == 'table' and item.get('name') == name) or
+                    item.get('table') == name):
+                selected.append(entry)
+                if kind == 'table':
+                    if table is not None:
+                        raise NetworkError('ambiguous owned nft table inventory')
+                    table = item
+    if table is None:
+        return None
+    return _canonical({'handle': table.get('handle'), 'comment': table.get('comment'),
+                       'sha256': _digest(_stable_nft(selected))})
+
+
+@functools.lru_cache(maxsize=1)
 def _foreign_nft(text, table):
     """Mark bits, conntrack zones and hidden iptables marks claimed by the nft
     ruleset outside the owned TABLE. A pure function of the listing text, so an
@@ -227,6 +253,7 @@ class Network:
                  wireguard_root='/etc/wireguard', owner_uid=0, allocation=None, receipt=None):
         self.profile, self.directory, self.runner = profile, directory_fd, runner
         self.boot_id = boot_id or own.current_boot_id()
+        self._batch_ipv4 = True
         self.wireguard_root, self.owner_uid = Path(wireguard_root), owner_uid
         self.receipt, self.allocation, self.uncertain = receipt, allocation, False
         if receipt is not None:
@@ -278,47 +305,44 @@ class Network:
         self._publish(replace(self.receipt, resources=tuple(
             r for r in self.receipt.resources if (r.kind, r.name) != (resource.kind, resource.name))))
 
-    def _snapshot(self):
+    def _snapshot(self, *, health=False):
         try:
-            snapshot = {
-                'links': _json(self.runner, 'ip', '-j', '-d', 'link', 'show'),
-                'routes': _json(self.runner, 'ip', '-j', '-4', 'route', 'show', 'table', 'all'),
-                'rules': _json(self.runner, 'ip', '-j', '-4', 'rule', 'show'),
-                'rules6': _json(self.runner, 'ip', '-j', '-6', 'rule', 'show'),
-            }
-            nft_text = _call(self.runner, 'nft', '-j', 'list', 'ruleset')
-            snapshot['nft'] = json.loads(nft_text)['nftables']
-            if any(not isinstance(v, list) or any(not isinstance(x, dict) for x in v)
-                   for v in snapshot.values()):
+            links = _json(self.runner, 'ip', '-j', '-d', 'link', 'show')
+            if not isinstance(links, list) or any(not isinstance(link, dict) for link in links):
                 raise ValueError
-            snapshot['owned_nft'] = self._nft_identity(snapshot['nft'])
+            ipv4 = None
+            if health and self._batch_ipv4:
+                link = next((x for x in links if x.get('ifname') == self.allocation.interface), None)
+                if link and link.get('linkinfo', {}).get('info_kind') == 'wireguard':
+                    ipv4 = _ipv4_health_batch(self.runner)
+                    if ipv4 is None or ipv4['addresses'][0]['ifindex'] != link.get('ifindex'):
+                        # Remember unusable batch support for this adapter only.
+                        # A concurrent link replacement does not disable batching.
+                        self._batch_ipv4 = ipv4 is not None
+                        # Restart with fresh links and the individual commands.
+                        return self._snapshot()
+            snapshot = {'links': links}
+            if ipv4 is None:
+                snapshot['routes'] = _json(self.runner, 'ip', '-j', '-4', 'route', 'show', 'table', 'all')
+                snapshot['rules'] = _json(self.runner, 'ip', '-j', '-4', 'rule', 'show')
+            else:
+                snapshot.update(ipv4)
+            snapshot['rules6'] = _json(self.runner, 'ip', '-j', '-6', 'rule', 'show')
+            nft_text = _call(self.runner, 'nft', '-j', 'list', 'ruleset')
+            pending = ('rules6',) if ipv4 is not None else ('routes', 'rules', 'rules6')
+            if any(not isinstance(snapshot[key], list) or any(not isinstance(row, dict) for row in snapshot[key])
+                   for key in pending):
+                raise ValueError
+            # Rebuild a private identity and bind this observation to the current
+            # profile. Only listing-derived data can outlive a snapshot.
+            owned = _owned_nft(nft_text, self.allocation.nft_table)
+            snapshot['owned_nft'] = (dict(json.loads(owned), profile_sha256=_digest(asdict(self.profile)))
+                                     if owned is not None else None)
             snapshot['table'] = TableNames()  # Shared by every check of this observation.
             snapshot['nft_text'] = nft_text
             return snapshot
         except (KeyError, TypeError, ValueError):
             raise NetworkError('incomplete live network inventory') from None
-
-    def _nft_identity(self, entries):
-        selected = []
-        table = None
-        for entry in entries:
-            for kind, item in entry.items():
-                if not isinstance(item, dict) or item.get('family') != 'inet':
-                    continue
-                if ((kind == 'table' and item.get('name') == self.allocation.nft_table) or
-                        item.get('table') == self.allocation.nft_table):
-                    selected.append(entry)
-                    if kind == 'table':
-                        if table is not None:
-                            raise NetworkError('ambiguous owned nft table inventory')
-                        table = item
-        if table is None:
-            return None
-        return {'handle': table.get('handle'), 'comment': table.get('comment'),
-                'sha256': _digest(_stable_nft(selected)),
-                # Bind observed kernel content to the profile used at acquisition;
-                # a new resolver or key must not inherit the old state's readiness.
-                'profile_sha256': _digest(asdict(self.profile))}
 
     def _directory_identity(self, path):
         fd = own.open_private_dir(path, owner_uid=self.owner_uid)
@@ -374,7 +398,9 @@ class Network:
                 return result
             if resource.identity.get('provisional'):
                 return dict(resource.identity)  # Same ifindex/kind and recorded-or-planned alias; never readiness.
-            addresses = _json(self.runner, 'ip', '-j', '-4', 'address', 'show', 'dev', a.interface)
+            addresses = snapshot.get('addresses')
+            if addresses is None:
+                addresses = _json(self.runner, 'ip', '-j', '-4', 'address', 'show', 'dev', a.interface)
             result['addresses'] = sorted(f"{x['local']}/{x['prefixlen']}" for dev in addresses
                                          for x in dev.get('addr_info', []) if x.get('family') == 'inet')
             result['prefix_route_flags'] = sorted(bool(x.get('noprefixroute', False)) for dev in addresses
@@ -425,8 +451,8 @@ class Network:
 
     def _allocation_conflict(self, snapshot):
         a = self.allocation
-        bits, zones, opaque = _foreign_nft(snapshot['nft_text'], a.nft_table)
-        zones = set(zones)
+        bits, nft_zones, opaque = _foreign_nft(snapshot['nft_text'], a.nft_table)
+        zones = set(nft_zones)  # Legacy claims belong to this observation alone.
         own_rules = {_canonical(r.identity['state']) for r in self.receipt.resources if r.kind == 'rule'}
         for rule in snapshot['rules']:
             if _canonical(rule) in own_rules:
@@ -451,8 +477,9 @@ class Network:
         if opaque and not {'iptables-nft-save', 'ip6tables-nft-save'} <= set(dumps):
             raise NetworkError('iptables-nft mark or conntrack rules need iptables-nft-save to be inventoried')
         for text in dumps.values():
-            bits |= _legacy_mask(text)
-            zones |= _legacy_zones(text)
+            claims, assigned = _legacy_usage(text)
+            bits |= claims
+            zones |= assigned
         return bool(bits & a.mask or a.zone in zones)
 
     def _acquire(self, kind, name, *argv, input=None):
@@ -580,7 +607,7 @@ class Network:
         if self.receipt is None or not self.receipt.resources:
             return Health((), (), ('unrecorded acquisition',) if self.uncertain else ())
         own.validate_receipt(self.receipt, boot_id=self.boot_id, attempt_id=self.receipt.attempt_id)
-        snapshot = self._snapshot()
+        snapshot = self._snapshot(health=True)
         matching, missing, changed = [], [], []
         for resource in self.receipt.resources:
             label = resource.kind + ':' + resource.name

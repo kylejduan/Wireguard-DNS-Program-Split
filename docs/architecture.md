@@ -77,13 +77,61 @@ The controller service reports running as soon as supervision starts, so Service
 
 ## Long-running resource limits
 
+The supervisor checks the dispatcher once a second using a dedicated UDP
+socket connected to `127.0.0.1:53`. Only its supervision thread uses the
+socket. Each check advances the transaction ID. An older reply cannot extend
+the 300 ms deadline. For a matching ID, the dispatcher must echo the entire
+question with the response bit set and no error. A failed check closes the
+socket. The supervisor also closes it when supervision stops, the dispatcher
+changes or the ID wraps. Forwarded lookups keep their own sockets.
+
+The UDP receive loop parses the DNS question once and answers the supervisor
+heartbeat locally even when all worker slots are occupied. Two reusable threads
+start on demand and sleep between queries. An incoming query can use an idle
+thread immediately or start a separate worker within the shared admission
+limit. There is no queue behind a slow resolver. Each admitted query owns its
+packet and takes its own route snapshot. Ordering waiters wake when the lower
+of the sentinel and loss-check sequence numbers advances. Both checks are still
+required for every direct decision and again before returning a direct answer.
+
+The UDP and TCP listeners use
+[Winsock events](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaeventselect)
+while idle. They [read and reset notifications together](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaenumnetworkevents)
+before each receive or accept. The reload thread and both listeners also wait
+on one manual-reset stop event. A stop request cancels active work and wakes
+all three threads. If event setup or waiting fails, the affected thread
+returns to bounded polling. The ETW loss check keeps its existing cadence.
+
+Each upstream UDP attempt binds a fresh ephemeral port on the source address
+chosen for that resolver. It sends with
+[`sendto`](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-sendto)
+and checks the [sender returned by `recvfrom`](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-recvfrom)
+before reading DNS fields. The socket address length, IPv4 family, address
+and port must all match. Unrelated datagrams can occupy receive queue space
+until discarded. They never renew the exchange deadline. Each reply still
+requires a matching transaction ID and response bit, followed by TTL handling.
+
+TDH reads both DNS event properties into one reusable buffer per callback.
+The process cache stores the normalized final image path. Each query still
+pins the process, checks its creation time and looks up the path in the current
+application list. Completed image lookups signal when the consumer needs to
+scan the worker slots.
+
+Windows checks loopback ownership against fresh IPv4
+[UDP owner](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedudptable)
+and [TCP listener](https://learn.microsoft.com/en-us/windows/win32/api/iphlpapi/nf-iphlpapi-getextendedtcptable)
+tables. The address, port and process ID must match. A failed or incomplete
+table read falls back to the existing CIM query. A successful read with no
+match fails the check. Validation still connects to TCP and checks the UDP
+heartbeat. The two-second supervision and 30-second health intervals are unchanged.
+
 The dispatcher resolves uncached process images off the ETW consumer in four workers, with 16 fixed job slots and pinned process handles. Each job keeps its original 150 ms deadline, and all identities share a 150 ms waiting budget per one-second window. This prevents a sequence of slow new processes from holding ordering sentinels behind repeated waits; an overdue job is not submitted or waited on again. Unknown attribution is recorded before the consumer can advance the next ordering sentinel, so unresolved work cannot let a direct lookup through. The 2,048-entry LRU cache is keyed by PID and creation time; failed resolutions are cached for one second. Late results populate only that cache, and classification uses the current included-app set. A running image whose final path cannot be opened is unknown, rather than guessed from its raw path. See [DNS isolation](dns-isolation.md).
 
 Dispatcher diagnostics use one asynchronous writer, a fixed 256-message queue capped at 256 KiB, and the existing bounded file sink. The brief queue lock covers fixed memory operations only, with allocation and disk/pipe I/O outside it. Full queues, oversized messages or unavailable writers drop diagnostics and count them in `LOG QUEUE DROPPED` lines; ordinary lock contention does not drop messages. Attribution state is retained independently. Tunnel-capacity refusals have at most one detailed line per second plus aggregate counters; global admission only increments a counter, which the background flusher reports. Resolver and log shutdown waits are each bounded to one second. An I/O operation ignoring cancellation retains its independently owned state until it returns or the process exits, without borrowing destroyed dispatcher objects.
 
 The Windows controller and native service host retain an 8 MiB current log and three archives (`.1` through `.3`). The dispatcher uses the same bounded writer for `dns-dispatcher.log`; stdout is a separate, short readiness log. A pre-existing oversized log is preserved in the first archive until ordinary rotation ages it out. Rotation failures drop diagnostics instead of growing a file past its limit or restarting networking. Child controller stdout/stderr is pumped through the host's bounded writer, so inherited handles cannot pin a growing log. The installing Windows account also receives read access to the logs subtree so the tray can open it without elevation. Logs may contain sensitive query and application metadata from other accounts on this machine; configuration, keys, executable code, and mutable state remain restricted to SYSTEM and Administrators.
 
-DNS attribution retains at most 4,096 name/type entries, with a ten-second lifetime and at most one expiry scan per second. Overflow blocks forwarding for ten seconds after the last dropped event: a lost selected hint must not turn into a direct query. The process-path cache is capped at 2,048 entries; at most 256 DNS workers run concurrently. A separate 128-exchange tunnel limit is held throughout each tunnel upstream exchange, including UDP completion over TCP, and released on every return or exception. Excess tunnel work fails closed promptly instead of occupying all workers during a resolver outage; direct exchanges do not acquire this reservation. Global ingress admission is still shared. TCP clients receive a five-second total request-read deadline and at most 64 requests per connection. Upstream TCP connect, send, and receive share one four-second deadline, including partial transfers. The ETW session is filtered at the provider to the query event alone. If ETW reports lost events or buffers, the dispatcher discards every attribution entry without tunnel evidence and refuses direct routes for ten seconds, so neither an earlier nor a later direct hint for the same name can stand in for a lost selected one; tunnel routing continues. ETW flushes immediately when a query requests attribution and retries every 10 ms while attribution is pending; idle maintenance uses a one-second cadence. Socket waits check shutdown every 200 ms; workers drain before their attribution and Winsock state is destroyed.
+DNS attribution retains at most 4,096 name/type entries, with a ten-second lifetime and at most one expiry scan per second. Overflow blocks forwarding for ten seconds after the last dropped event: a lost selected hint must not turn into a direct query. The process-path cache is capped at 2,048 entries; at most 256 DNS workers run concurrently. A separate 128-exchange tunnel limit is held throughout each tunnel upstream exchange, including UDP completion over TCP, and released on every return or exception. Excess tunnel work fails closed promptly instead of occupying all workers during a resolver outage; direct exchanges do not acquire this reservation. Global ingress admission is still shared. TCP clients receive a five-second total request-read deadline and at most 64 requests per connection. Upstream TCP connect, send, and receive share one four-second deadline, including partial transfers. The ETW session is filtered at the provider to the query event alone. If ETW reports lost events or buffers, the dispatcher discards every attribution entry without tunnel evidence and refuses direct routes for ten seconds, so neither an earlier nor a later direct hint for the same name can stand in for a lost selected one; tunnel routing continues. ETW flushes immediately when a query requests attribution and retries every 10 ms while attribution is pending; idle maintenance uses a one-second cadence. Active socket operations check shutdown at least every 200 ms. Workers drain before their attribution and Winsock state is destroyed.
 
 Health-failure evidence retains ten snapshots with at most 2 MiB per component log. Each copy uses the size observed when it opens the log, so an active writer cannot extend the copy indefinitely. Health, repair, cleanup and adapter-maintenance scheduling use monotonic time, so wall-clock changes cannot delay checks. DNS and WFP component operations are serialized; process-stop waits are bounded.
 

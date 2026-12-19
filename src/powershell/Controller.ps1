@@ -148,10 +148,12 @@ function Get-StackState {
     # The dispatcher process is the supervisor's, which replaces one that ends within about a second, so a
     # dispatcher between processes is not a reason to repair the stack; the health check validates it.
     $tunnelRetry = Test-Path -LiteralPath $tunnelRetryFile -PathType Leaf
-    if (-not ($tunnelRetry -or (Test-Path -LiteralPath $activeFile -PathType Leaf)) -or
-        -not (Test-Path -LiteralPath $filtersInstalledFile -PathType Leaf) -or
-        -not (Test-Path -LiteralPath (Join-Path $state 'dns-etw-session.txt') -PathType Leaf) -or
-        -not (Test-Path -LiteralPath $dispatcherSupervisedFile -PathType Leaf)) { return 'Inactive' }
+    # These are absolute filesystem paths. Avoid a provider lookup on a positive
+    # hit, but let Test-Path distinguish a missing leaf from a provider error.
+    foreach ($marker in $activeFile, $filtersInstalledFile, [IO.Path]::Combine($state, 'dns-etw-session.txt'), $dispatcherSupervisedFile) {
+        if ($tunnelRetry -and $marker -eq $activeFile) { continue }
+        if (-not [IO.File]::Exists($marker) -and -not (Test-Path -LiteralPath $marker -PathType Leaf)) { return 'Inactive' }
+    }
     try {$service = Get-Service -Name $configuration.ServiceName -ErrorAction Stop}
     catch {
         if($_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName*'){return 'TunnelDown'}
@@ -878,7 +880,7 @@ try {
             }
             break
         }
-        $desired = Test-Path -LiteralPath $enabledFile -PathType Leaf
+        $desired = [IO.File]::Exists($enabledFile) -or (Test-Path -LiteralPath $enabledFile -PathType Leaf)
         # Sample before potentially slow health/repair work so an uplink outage
         # does not keep pushing the physical observation behind DNS timeouts.
         if ($desired) { Test-ProgramSplitPhysicalRecovery -Root $root }

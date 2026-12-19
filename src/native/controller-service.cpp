@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <windows.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -135,6 +136,7 @@ std::wstring powerShellPath() {
 }
 
 #include "dispatcher-supervisor.h"
+#include "heartbeat-self-test.h"
 #include "bounded-run.h"
 
 bool launchController(HANDLE job, HANDLE& child, HANDLE log) {
@@ -374,7 +376,8 @@ int selfTest() {
     if (dispatcherFailurePersistent(3, 1000, 3999) || dispatcherFailurePersistent(50, 1000, 10999) ||
         dispatcherFailurePersistent(2, 1000, 11000) || dispatcherFailurePersistent(3, 1000, 999) ||
         !dispatcherFailurePersistent(3, 1000, 11000)) return 21;
-    std::wcout << L"PASS: bounded logs and controller service command-line setup and exit reporting.\n";
+    if (!heartbeatSelfTest()) return 22;
+    std::wcout << L"PASS: bounded logs, dispatcher heartbeat, controller service command-line setup and exit reporting.\n";
     return 0;
 }
 

@@ -5,7 +5,7 @@ struct Question {
     uint16_t type;
 };
 
-std::optional<Question> parseQuestion(const std::vector<char>& packet) {
+std::optional<Question> parseQuestion(std::span<const char> packet) {
     if (packet.size() < 17 || static_cast<unsigned char>(packet[4]) != 0 ||
         static_cast<unsigned char>(packet[5]) != 1) return std::nullopt;
     size_t offset = 12;
@@ -15,24 +15,25 @@ std::optional<Question> parseQuestion(const std::vector<char>& packet) {
         if (!length) break;
         if ((length & 0xc0) || offset + length > packet.size()) return std::nullopt;
         if (!name.empty()) name.push_back(L'.');
+        if (name.size() + length > 253) return std::nullopt;
         for (unsigned i = 0; i < length; ++i) name.push_back(static_cast<unsigned char>(packet[offset++]));
     }
-    if (name.empty() || name.size() > 253 || offset + 4 > packet.size()) return std::nullopt;
+    if (name.empty() || offset + 4 > packet.size()) return std::nullopt;
     const uint16_t type = (static_cast<unsigned char>(packet[offset]) << 8) |
                           static_cast<unsigned char>(packet[offset + 1]);
-    return Question{normalizeName(name), type};
+    return Question{normalizeName(std::move(name)), type};
 }
 
-std::vector<char> makeServfail(const std::vector<char>& query) {
+std::vector<char> makeServfail(std::span<const char> query) {
     if (query.size() < 12) return {};
-    auto response = query;
+    std::vector<char> response(query.begin(), query.end());
     response[2] = static_cast<char>(static_cast<unsigned char>(response[2]) | 0x80);
     response[3] = static_cast<char>((static_cast<unsigned char>(response[3]) & 0xf0) | 0x02);
     std::fill(response.begin() + 6, response.begin() + 12, 0);
     return response;
 }
 
-bool matchingResponse(const std::vector<char>& query, const std::vector<char>& response) {
+bool matchingResponse(std::span<const char> query, std::span<const char> response) {
     return query.size() >= 2 && response.size() >= 12 && response[0] == query[0] &&
            response[1] == query[1] && (static_cast<unsigned char>(response[2]) & 0x80);
 }
@@ -86,8 +87,6 @@ sockaddr_in address(const wchar_t* ip, uint16_t port) {
     return result;
 }
 
-#include "dns-sockets.h"
-
 std::optional<std::vector<char>> udpExchange(const std::vector<char>& packet, sockaddr_in source,
                                              sockaddr_in resolver, unsigned timeoutMilliseconds = 4000) {
     SOCKET upstream = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -98,17 +97,30 @@ std::optional<std::vector<char>> udpExchange(const std::vector<char>& packet, so
     source.sin_port = 0;
     std::optional<std::vector<char>> result;
     if (bind(upstream, reinterpret_cast<sockaddr*>(&source), sizeof(source)) == 0 &&
-        connectBefore(upstream, resolver, deadline) &&
         socketReady(upstream, true, deadline) &&
-        send(upstream, packet.data(), static_cast<int>(packet.size()), 0) == static_cast<int>(packet.size())) {
-        // Receive on the stack and retain only the answer. A connected socket admits only the
-        // resolver's address; a stale or mismatched datagram is skipped until the deadline.
-        std::array<char, 65535> buffer;
+        sendto(upstream, packet.data(), static_cast<int>(packet.size()), 0,
+               reinterpret_cast<const sockaddr*>(&resolver), sizeof(resolver)) == static_cast<int>(packet.size())) {
+        // One new source-bound socket per attempt. A silent resolver needs no
+        // receive buffer. FIONREAD can include more than one queued datagram.
+        std::vector<char> response;
         while (socketReady(upstream, false, deadline)) {
-            const int received = recv(upstream, buffer.data(), static_cast<int>(buffer.size()), 0);
-            if (received == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
-            if (received <= 0) break;
-            std::vector<char> response(buffer.data(), buffer.data() + received);
+            u_long queued{};
+            if (ioctlsocket(upstream, FIONREAD, &queued) || !queued) queued = 65535;
+            response.resize(std::min(queued, 65535UL));
+            sockaddr_in peer{};
+            int peerSize = sizeof(peer);
+            const int received = recvfrom(upstream, response.data(), static_cast<int>(response.size()), 0,
+                                          reinterpret_cast<sockaddr*>(&peer), &peerSize);
+            if (received == SOCKET_ERROR) {
+                if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+                break;
+            }
+            // sendto leaves peer filtering to us. Check the full endpoint before
+            // inspecting any DNS bytes. Other senders never extend the deadline.
+            if (peerSize != sizeof(peer) || peer.sin_family != AF_INET ||
+                peer.sin_addr.s_addr != resolver.sin_addr.s_addr || peer.sin_port != resolver.sin_port) continue;
+            if (!received) break;
+            response.resize(static_cast<size_t>(received));
             if (!matchingResponse(packet, response)) continue;
             if (zeroResponseTtls(response)) result = std::move(response);
             break;

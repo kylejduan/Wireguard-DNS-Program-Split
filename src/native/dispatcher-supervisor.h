@@ -169,42 +169,89 @@ void republishProcessId(const std::filesystem::path& path, const std::filesystem
     }
 }
 
-// One liveness query to 127.0.0.1:53, which the dispatcher's receive loop answers itself; a process that
-// exists but is hung or suspended does not.
-bool dispatcherAnswers() {
-    SOCKET probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (probe == INVALID_SOCKET) return false;
-    sockaddr_in target{};
-    target.sin_family = AF_INET;
-    target.sin_port = htons(53);
-    target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    const unsigned short id = static_cast<unsigned short>(GetTickCount64() ^ GetCurrentThreadId());
-    std::vector<char> query{static_cast<char>(id >> 8), static_cast<char>(id & 0xff), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0};
-    for (const std::string label : {"liveness", "wireguard-program-split", "invalid"}) {
-        query.push_back(static_cast<char>(label.size()));
-        query.insert(query.end(), label.begin(), label.end());
+// Local liveness only. One supervisor thread owns the connected loopback
+// socket. It never carries forwarded DNS and never survives a failed check,
+// a change of dispatcher, or transaction ID wrap.
+class DispatcherHeartbeat {
+    friend bool heartbeatSelfTest();
+public:
+    explicit DispatcherHeartbeat(unsigned short port = 53) : port_(port) {
+        for (const std::string label : {"liveness", "wireguard-program-split", "invalid"}) {
+            query_.push_back(static_cast<char>(label.size()));
+            query_.insert(query_.end(), label.begin(), label.end());
+        }
+        query_.insert(query_.end(), {0, 0, 1, 0, 1});
     }
-    query.insert(query.end(), {0, 0, 1, 0, 1});
-    bool answered = false;
-    if (!connect(probe, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) &&
-        send(probe, query.data(), static_cast<int>(query.size()), 0) == static_cast<int>(query.size())) {
+    DispatcherHeartbeat(const DispatcherHeartbeat&) = delete;
+    DispatcherHeartbeat& operator=(const DispatcherHeartbeat&) = delete;
+    ~DispatcherHeartbeat() { reset(); }
+
+    void reset() {
+        if (probe_ != INVALID_SOCKET) closesocket(probe_);
+        probe_ = INVALID_SOCKET;
+    }
+
+    bool invalidReply() const { return invalidReply_; }
+
+    bool answers() {
+        invalidReply_ = false;
+        if (!++id_) reset();
+        if (probe_ == INVALID_SOCKET && !openProbe()) {
+            reset();
+            return false;
+        }
+        query_[0] = static_cast<char>(id_ >> 8);
+        query_[1] = static_cast<char>(id_ & 0xff);
+        const int length = static_cast<int>(query_.size());
+        if (send(probe_, query_.data(), length, 0) == length && receiveReply(length)) return true;
+        reset();
+        return false;
+    }
+
+private:
+    bool openProbe() {
+        probe_ = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+        if (probe_ == INVALID_SOCKET) return false;
+        sockaddr_in target{};
+        target.sin_family = AF_INET;
+        target.sin_port = htons(port_);
+        target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        u_long enabled = 1;
+        return connect(probe_, reinterpret_cast<const sockaddr*>(&target), sizeof(target)) == 0 &&
+               ioctlsocket(probe_, FIONBIO, &enabled) == 0;
+    }
+
+    bool receiveReply(int length) {
         const ULONGLONG deadline = GetTickCount64() + kLivenessTimeoutMilliseconds;
-        char reply[512];
-        for (ULONGLONG now = GetTickCount64(); !answered && now < deadline; now = GetTickCount64()) {
+        for (ULONGLONG now = GetTickCount64(); now < deadline; now = GetTickCount64()) {
             fd_set readable;
             FD_ZERO(&readable);
-            FD_SET(probe, &readable);
+            FD_SET(probe_, &readable);
             const timeval wait{0, static_cast<long>((deadline - now) * 1000)};
             if (select(0, &readable, nullptr, nullptr, &wait) <= 0) break;
-            const int received = recv(probe, reply, sizeof(reply), 0);
-            if (received == SOCKET_ERROR) break;
-            answered = received >= 12 && static_cast<unsigned char>(reply[0]) == (id >> 8) &&
-                       static_cast<unsigned char>(reply[1]) == (id & 0xff) && (static_cast<unsigned char>(reply[2]) & 0x80);
+            char response[512];
+            const int received = recv(probe_, response, sizeof(response), 0);
+            if (received == SOCKET_ERROR) {
+                if (WSAGetLastError() == WSAEWOULDBLOCK) continue;
+                break;
+            }
+            // A stale datagram does not renew the deadline. The dispatcher
+            // echoes the exact question with QR set for the current ID.
+            if (received < 2 || response[0] != query_[0] || response[1] != query_[1]) continue;
+            invalidReply_ = received != length || static_cast<unsigned char>(response[2]) != 0x81 ||
+                            std::memcmp(response + 3, query_.data() + 3, query_.size() - 3) != 0;
+            return !invalidReply_;
         }
+        return false;
     }
-    closesocket(probe);
-    return answered;
-}
+
+    const unsigned short port_;
+    unsigned short id_{static_cast<unsigned short>(GetTickCount64() ^ GetCurrentThreadId())};
+    SOCKET probe_{INVALID_SOCKET};
+    bool invalidReply_{};
+    std::vector<char> query_{0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+};
 
 void superviseLoop(const std::filesystem::path& root, HANDLE stop);
 
@@ -243,7 +290,14 @@ void superviseLoop(const std::filesystem::path& root, HANDLE stop) {
     unsigned failures{};
     ULONGLONG firstFailure{};
     bool answered = false;
-    const auto resetLiveness = [&] { failures = 0; firstFailure = 0; answered = false; lastProbe = 0; };
+    DispatcherHeartbeat heartbeat;
+    const auto resetLiveness = [&] {
+        heartbeat.reset();
+        failures = 0;
+        firstFailure = 0;
+        answered = false;
+        lastProbe = 0;
+    };
     struct Handles {
         HANDLE& child;
         HANDLE& helper;
@@ -322,14 +376,16 @@ void superviseLoop(const std::filesystem::path& root, HANDLE stop) {
         if (alive && (published || now - childSince >= kStartupDeadlineMilliseconds) &&
             now - lastProbe >= kLivenessIntervalMilliseconds) {
             lastProbe = now;
-            if (dispatcherAnswers()) {
+            if (heartbeat.answers()) {
                 failures = 0;
                 firstFailure = 0;
                 answered = true;
             } else {
                 if (!failures) firstFailure = now;
                 ++failures;
-                if (dispatcherFailurePersistent(failures, firstFailure, now)) replace(L" does not answer");
+                if (dispatcherFailurePersistent(failures, firstFailure, now)) {
+                    replace(heartbeat.invalidReply() ? L" returned an invalid heartbeat reply" : L" does not answer");
+                }
             }
         }
         const bool ready = published && answered && failures == 0;

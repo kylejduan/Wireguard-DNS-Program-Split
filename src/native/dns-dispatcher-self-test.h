@@ -1,85 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Private implementation fragment of dns-dispatcher.cpp.
-bool socketDeadlineTest() {
-    WSADATA winsock{};
-    if (WSAStartup(MAKEWORD(2, 2), &winsock)) return false;
-    struct Cleanup { ~Cleanup() { WSACleanup(); } } cleanup;
-    SocketOwner listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    auto endpoint = address(L"127.0.0.1", 0);
-    if (bind(listener.value, reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint)) || listen(listener.value, 1)) return false;
-    int size = sizeof(endpoint);
-    if (getsockname(listener.value, reinterpret_cast<sockaddr*>(&endpoint), &size)) return false;
-    SocketOwner sender(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    if (!nonblocking(sender.value) || !connectBefore(sender.value, endpoint, afterMilliseconds(1000))) return false;
-    SocketOwner receiver(accept(listener.value, nullptr, nullptr));
-    if (receiver.value == INVALID_SOCKET || !nonblocking(receiver.value)) return false;
-    // A peer making steady partial progress cannot extend the total transfer deadline.
-    std::atomic_bool done{};
-    std::thread trickle([&] {
-        while (!done) {
-            if (send(sender.value, "x", 1, 0) != 1) break;
-            Sleep(20);
-        }
-    });
-    char data[100]{};
-    const auto start = std::chrono::steady_clock::now();
-    const bool completed = receiveAll(receiver.value, data, sizeof(data), afterMilliseconds(120));
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    done = true;
-    trickle.join();
-    if (completed || elapsed > std::chrono::seconds(1)) return false;
-    // Shutdown interrupts an otherwise long I/O deadline.
-    gRunning = false;
-    const bool stopped = !receiveAll(receiver.value, data, sizeof(data), afterMilliseconds(5000));
-    gRunning = true;
-    return stopped;
-}
-
-bool exchangeTest(const std::vector<char>& query, bool tcp, bool decoy = false) {
-    WSADATA winsock{};
-    if (WSAStartup(MAKEWORD(2, 2), &winsock)) return false;
-    struct Cleanup { ~Cleanup() { WSACleanup(); } } cleanup;
-    SocketOwner listener(socket(AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, tcp ? IPPROTO_TCP : IPPROTO_UDP));
-    auto endpoint = address(L"127.0.0.1", 0);
-    if (!nonblocking(listener.value) || bind(listener.value, reinterpret_cast<sockaddr*>(&endpoint), sizeof(endpoint))) return false;
-    int length = sizeof(endpoint);
-    if (getsockname(listener.value, reinterpret_cast<sockaddr*>(&endpoint), &length) || (tcp && listen(listener.value, 1))) return false;
-    auto reply = query;
-    reply[2] = static_cast<char>(0x80);
-    std::thread server([&] {
-        const auto deadline = afterMilliseconds(1500);
-        if (!socketReady(listener.value, false, deadline)) return;
-        if (tcp) {
-            SocketOwner client(accept(listener.value, nullptr, nullptr));
-            if (!nonblocking(client.value)) return;
-            uint16_t size{};
-            if (!receiveAll(client.value, reinterpret_cast<char*>(&size), sizeof(size), deadline)) return;
-            std::vector<char> request(ntohs(size));
-            if (!receiveAll(client.value, request.data(), static_cast<int>(request.size()), deadline) || request != query) return;
-            sendDnsFrame(client.value, reply, deadline);
-        } else {
-            sockaddr_in peer{};
-            int peerSize = sizeof(peer);
-            std::vector<char> request(65535);
-            const int received = recvfrom(listener.value, request.data(), static_cast<int>(request.size()), 0,
-                                          reinterpret_cast<sockaddr*>(&peer), &peerSize);
-            if (received != static_cast<int>(query.size())) return;
-            if (decoy) {
-                // A datagram with another transaction ID must not end the exchange.
-                auto other = reply;
-                other[1] ^= 1;
-                sendto(listener.value, other.data(), static_cast<int>(other.size()), 0,
-                       reinterpret_cast<sockaddr*>(&peer), peerSize);
-            }
-            sendto(listener.value, reply.data(), static_cast<int>(reply.size()), 0,
-                   reinterpret_cast<sockaddr*>(&peer), peerSize);
-        }
-    });
-    const auto answer = tcp ? tcpExchange(query, address(L"127.0.0.1", 0), endpoint)
-                            : udpExchange(query, address(L"127.0.0.1", 0), endpoint);
-    server.join();
-    return answer && *answer == reply;
-}
+#include "dns-socket-self-test.h"
 
 // A barrier that completes at once, as if every earlier event had been processed and checked for loss.
 void immediateBarrier(Hints& hints) {
@@ -103,8 +24,8 @@ void lateSelectedBarrier(Hints& hints, std::thread& late, const wchar_t* name) {
     });
 }
 
-int hintProgressDoesNotFinishBarrierTest() {
-    Hints hints({L"c:\\apps\\selected.exe"});
+int hintProgressDoesNotFinishBarrierTest(bool checkFirst) {
+    Hints hints({L"c:\\apps\\selected.exe"}, std::chrono::seconds(3), std::chrono::seconds(3));
     std::atomic<unsigned long long> sequence{};
     std::atomic_bool finished{};
     std::optional<bool> answer;
@@ -122,14 +43,20 @@ int hintProgressDoesNotFinishBarrierTest() {
     hints.addResolved(std::wstring(300, L'x'), 1, L"c:\\apps\\selected.exe");
     Sleep(10);
     held = held && !finished;
-    hints.sentinelProcessed(sequence);
+    if (checkFirst) hints.flushChecked(sequence);
+    else hints.sentinelProcessed(sequence);
     Sleep(10);
     held = held && !finished;
-    hints.flushChecked(sequence);
+    if (checkFirst) hints.sentinelProcessed(sequence);
+    else hints.flushChecked(sequence);
+    // A missed notification would let wait_until see both markers only at timeout.
+    const auto wakeBy = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!finished && std::chrono::steady_clock::now() < wakeBy) Sleep(1);
+    const bool woke = finished;
     waiting.join();
-    // Neither hint updates, loss/overflow nor the sentinel alone can finish the
-    // barrier. Once both progress markers arrive, lost attribution still refuses.
-    return held && finished && !answer.has_value() ? 0 : 72;
+    // Neither hint updates, loss/overflow nor a single marker can finish the
+    // barrier. Once both markers arrive, lost attribution still refuses.
+    return held && woke && !answer.has_value() ? 0 : 72;
 }
 
 int pendingImageTest() {
@@ -138,7 +65,7 @@ int pendingImageTest() {
     wgps::ImageResolver images([gate](HANDLE) {
         SetEvent(gate->entered);
         WaitForSingleObject(gate->release, INFINITE);
-        return std::wstring(L"c:\\apps\\direct.exe");
+        return std::wstring(L"C:\\Apps\\Direct.EXE");
     }, 40);
     Hints hints({}, std::chrono::milliseconds(3000), std::chrono::milliseconds(100), &images);
     immediateBarrier(hints);
@@ -157,7 +84,10 @@ int pendingImageTest() {
     }
     if (result.path.empty() || hints.take(L"slow.example", 1).has_value()) return 102;
     hints.add(L"after.example", 1, GetCurrentProcessId(), 0, 0, kQueryEvent);
-    return hints.take(L"after.example", 1) == std::optional<bool>(true) ? 0 : 103;
+    if (hints.take(L"after.example", 1) != std::optional<bool>(true)) return 103;
+    hints.setIncluded({});
+    hints.add(L"unlisted.example", 1, GetCurrentProcessId(), 0, 0, kQueryEvent);
+    return hints.take(L"unlisted.example", 1) == std::optional<bool>(false) ? 0 : 127;
 }
 
 int blockedHintLogTest() {
@@ -198,7 +128,9 @@ int blockedHintLogTest() {
 }
 
 int barrierTest() {
-    if (const int progress = hintProgressDoesNotFinishBarrierTest()) return progress;
+    for (bool checkFirst : {true, false}) {
+        if (const int progress = hintProgressDoesNotFinishBarrierTest(checkFirst)) return progress;
+    }
     // The selected query's event is delivered after its packet, behind an earlier unlisted hint: TUNNEL.
     std::thread late;
     Hints ordered({L"c:\\apps\\selected.exe"});
@@ -409,6 +341,7 @@ int failoverTest(const std::vector<char>& query) {
     DirectResolvers state(std::chrono::milliseconds(600));
     const auto loopback = address(L"127.0.0.1", 0);
     const std::vector<DirectRoute> resolvers{{loopback, primary.endpoint}, {address(L"127.0.0.2", 0), secondary.endpoint}};
+    if (!closedPortTest(query, resolvers[1])) return 128;
     const auto exchange = [&](size_t& answeredBy) {
         const auto started = std::chrono::steady_clock::now();
         const auto response = directExchange(query, resolvers, state,
@@ -466,7 +399,120 @@ int failoverTest(const std::vector<char>& query) {
     return 0;
 }
 
+// Occupy every reusable slot, then send another job through the burst path.
+// A worker that throws must release its captures and accept the next handoff.
+bool udpWorkerTest() {
+    std::atomic_uint entered{}, finished{};
+    std::atomic_bool release{};
+    auto marker = std::make_shared<int>(42);
+    std::weak_ptr<int> lifetime = marker;
+    {
+        wgps::UdpWorkers workers;
+        struct Release { std::atomic_bool& flag; ~Release() { flag = true; } } guard{release};
+        const auto until = [](const auto& test) {
+            const auto deadline = afterMilliseconds(3000);
+            while (!test()) {
+                if (std::chrono::steady_clock::now() >= deadline) return false;
+                Sleep(1);
+            }
+            return true;
+        };
+        for (unsigned i = 0; i < wgps::UdpWorkers::kSlots; ++i) {
+            wgps::UdpWorkers::Task busy = [&, retained = marker] {
+                (void)retained;
+                ++entered;
+                while (!release) Sleep(1);
+                ++finished;
+                throw 1;
+            };
+            if (!until([&] { return workers.handOff(busy); })) return false;
+        }
+        marker.reset();
+        if (!until([&] { return entered == wgps::UdpWorkers::kSlots; }) || lifetime.expired()) return false;
+        wgps::UdpWorkers::Task burst = [&] { ++finished; };
+        if (workers.handOff(burst) || !burst) return false;
+        std::thread(std::move(burst)).join();
+        if (finished != 1) return false;
+        release = true;
+        if (!until([&] { return lifetime.expired(); })) return false;
+        wgps::UdpWorkers::Task last = [&] { ++finished; };
+        if (!until([&] { return workers.handOff(last); })) return false;
+        // Destruction must join even if the handoff has not yet started.
+    }
+    return finished == wgps::UdpWorkers::kSlots + 2;
+}
+
+int udpIngressTest(const std::vector<char>& query) {
+    WSADATA winsock{};
+    if (WSAStartup(MAKEWORD(2, 2), &winsock)) return 115;
+    struct Cleanup { ~Cleanup() { gUdpListener = INVALID_SOCKET; WSACleanup(); } } cleanup;
+    TestResolver direct(true), tunnel(true);
+    SocketOwner client(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    SocketOwner listener(socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    gUdpListener = listener.value;
+    auto endpoint = address(L"127.0.0.1", 0);
+    int size = sizeof(endpoint);
+    if (!nonblocking(client.value) || !nonblocking(listener.value) ||
+        bind(client.value, reinterpret_cast<sockaddr*>(&endpoint), size) ||
+        bind(listener.value, reinterpret_cast<sockaddr*>(&endpoint), size) ||
+        getsockname(client.value, reinterpret_cast<sockaddr*>(&endpoint), &size)) return 116;
+    Hints hints({L"selected.exe"});
+    immediateBarrier(hints);
+    wgps::UdpWorkers workers;
+    const auto source = address(L"127.0.0.1", 0);
+    setRoutes({{{source, direct.endpoint}}, source, tunnel.endpoint});
+    const auto checkReply = [&](std::vector<char> packet, unsigned code, bool full = false) {
+        auto expected = packet;
+        expected[2] = static_cast<char>(static_cast<unsigned char>(expected[2]) | 0x80);
+        expected[3] = static_cast<char>(code);
+        // Model all slots held, without launching hundreds of threads.
+        if (full) gActiveWorkers.fetch_add(kMaxWorkers);
+        dispatchUdp(workers, hints, packet, endpoint, size, qpcNow());
+        if (full) gActiveWorkers.fetch_sub(kMaxWorkers);
+        std::fill(packet.begin(), packet.end(), 0); // ingress buffer is immediately reusable
+        std::vector<char> reply(512);
+        int received = -1;
+        if (socketReady(client.value, false, afterMilliseconds(2000))) {
+            received = recv(client.value, reply.data(), static_cast<int>(reply.size()), 0);
+        }
+        // Detached burst workers borrow hints. Never unwind their storage on a stuck lease.
+        const auto drainBy = afterMilliseconds(10000);
+        while (gActiveWorkers.load()) {
+            if (std::chrono::steady_clock::now() >= drainBy) ExitProcess(123);
+            Sleep(1);
+        }
+        return received == static_cast<int>(expected.size()) && std::equal(expected.begin(), expected.end(), reply.begin());
+    };
+    hints.addResolved(L"Example.COM.", 1, L"direct.exe");
+    if (!checkReply(query, 0) || !direct.lastPeer || tunnel.lastPeer) return 117;
+    direct.lastPeer = 0;
+    hints.addResolved(L"example.com", 1, L"SELECTED.EXE");
+    if (!checkReply(query, 0) || direct.lastPeer || !tunnel.lastPeer) return 118;
+    tunnel.lastPeer = 0;
+    auto malformed = query;
+    malformed[12] = static_cast<char>(0xc0);
+    if (!checkReply(malformed, 2)) return 119;
+    auto heartbeat = std::vector<char>(query.begin(), query.begin() + 12);
+    // Pin the supervisor's exact wire format, including its nonzero
+    // transaction ID, recursion-desired flag and NOERROR response.
+    heartbeat[0] = 0x13;
+    heartbeat[1] = 0x37;
+    heartbeat[2] = 1;
+    for (const std::string label : {"liveness", "wireguard-program-split", "invalid"}) {
+        heartbeat.push_back(static_cast<char>(label.size()));
+        heartbeat.insert(heartbeat.end(), label.begin(), label.end());
+    }
+    heartbeat.insert(heartbeat.end(), {0, 0, 1, 0, 1});
+    if (!checkReply(heartbeat, 0) || direct.lastPeer || tunnel.lastPeer) return 120;
+    heartbeat[13] = 'L'; // Case-insensitive recognition must still echo the original question.
+    const auto refused = gAdmissionRefusals.load();
+    if (!checkReply(heartbeat, 0, true) || gAdmissionRefusals != refused) return 121;
+    if (!checkReply(query, 2, true) || gAdmissionRefusals != refused + 1 || direct.lastPeer || tunnel.lastPeer) return 122;
+    return 0;
+}
+
 int selfTest() {
+    if (!listenerWaitTest()) return 126;
     std::vector<char> query(12, 0);
     query[5] = 1;
     for (const std::string& label : {std::string("example"), std::string("com")}) {
@@ -475,6 +521,16 @@ int selfTest() {
     }
     query.insert(query.end(), {0, 0, 1, 0, 1});
     auto parsed = parseQuestion(query);
+    for (int last : {61, 62}) {
+        std::vector<char> boundary(12, 0);
+        boundary[5] = 1;
+        for (int length : {63, 63, 63, last}) {
+            boundary.push_back(static_cast<char>(length));
+            boundary.insert(boundary.end(), length, 'a');
+        }
+        boundary.insert(boundary.end(), {0, 0, 1, 0, 1});
+        if (parseQuestion(boundary).has_value() != (last == 61)) return 103;
+    }
     // A whole answer replaces a truncated one only within the size the client advertised.
     if (advertisedUdpSize(query) != 512) return 60;
     auto withEdns = query;
@@ -672,11 +728,14 @@ int selfTest() {
         gLog.reset();
         if (barrier) return barrier;
     }
+    if (!udpWorkerTest()) return 121;
+    if (const int ingress = udpIngressTest(query)) return ingress;
     if (const int failover = failoverTest(query)) return failover;
     if (const int capacity = tunnelCapacityTest(query)) return capacity;
     if (!wgps::asyncLogSelfTest()) return 100;
     if (!wgps::asyncLogContentionSelfTest()) return 110;
     if (!wgps::asyncLogFinalDropSelfTest()) return 112;
+    if (!wgps::asyncLogBurstSelfTest()) return 124;
     if (!wgps::imageResolverSelfTest()) return 104;
     if (!wgps::imageResolverExhaustionTest()) return 105;
     if (!wgps::imageResolverCancellationTest()) return 109;
@@ -702,9 +761,13 @@ int selfTest() {
     } catch (const std::runtime_error&) {}
     if (!socketDeadlineTest()) return 28;
     if (!exchangeTest(query, false) || !exchangeTest(query, true) || !exchangeTest(query, false, true)) return 29;
+    if (!udpPeerTest(query, true) || !udpPeerTest(query, false)) return 127;
     auto largeQuery = query;
     largeQuery.resize(65507, 0); // Maximum IPv4 UDP payload, also a large TCP frame.
     if (!exchangeTest(largeQuery, false) || !exchangeTest(largeQuery, true)) return 30;
+    auto mediumQuery = query;
+    mediumQuery.resize(4096, 0);
+    if (!exchangeTest(mediumQuery, false, true)) return 125;
     largeQuery.resize(65535, 0);
     if (!exchangeTest(largeQuery, true)) return 31;
     if (gHintWaiters.load()) return 30;

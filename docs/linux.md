@@ -184,13 +184,33 @@ read again after each listing so a listing raced by a change is never kept) is
 unchanged. Any nft or iptables-nft edit, flush or deletion advances it, so the
 next check lists again. The kernel removes an owner-bound table (flag `owner`)
 when its owning process closes its netlink socket without advancing the
-generation, so while any such table is listed nothing is reused. The analysis of foreign nftables marks is likewise
-computed once per distinct listing. Legacy `-save` dumps run only when legacy
-tables exist (`/proc/net/ip_tables_names`, `/proc/net/ip6_tables_names`);
-otherwise they would print nothing. Named routing tables are read once per
-observation. On the VM with a ruleset shaped like the reference host's, these
-changes halved the controller's steady-state CPU (11.9 to 5.9 ms per second)
-and cut each check from 24 to 14 spawned commands.
+generation, so the controller requests fresh listings while one is present.
+
+When the WireGuard interface is present, a health observation collects IPv4
+routes, routing rules and the addresses of `wgps0` with one read-only
+[`ip -batch` invocation](https://man7.org/linux/man-pages/man8/ip.8.html).
+The commands are fixed. Link details and IPv6 rules are still read separately.
+The controller requires exactly three JSON arrays with the expected record
+types, a matching interface index and no warnings. Unusable output is
+discarded and the observation starts over with fresh individual listings.
+A failed or unsupported batch disables batching for that network adapter
+instance. A mismatched index triggers a fresh observation without disabling
+future batches. A timeout fails the observation immediately. Acquisition
+and teardown retain their individual readbacks. No route, rule or address
+listing is reused between health observations.
+
+The controller keeps the last successful owned table digest and foreign mark
+and zone analysis separately. Each lookup requires the exact nftables text and
+table name. Every observation still binds that identity to the current profile
+and checks tool availability. One pass over each iptables dump collects marks
+and CT zones together. The controller keeps up to four successful results for
+exact dump texts of at most 262,144 characters each. Larger dumps are streamed
+through the same parser on every check. Legacy `-save` dumps run only when
+legacy tables exist (`/proc/net/ip_tables_names`, `/proc/net/ip6_tables_names`).
+Named routing tables are read once per observation. Earlier VM measurements
+with a ruleset shaped like the reference host's showed that controller changes
+including generation-based listing reuse halved steady-state CPU (11.9 to
+5.9 ms per second) and cut each check from 24 to 14 spawned commands.
 
 The target is added local p99 overhead below 1 ms where practical, with minimal
 CPU cost. See the [performance comparison](linux-performance.md) for the controlled

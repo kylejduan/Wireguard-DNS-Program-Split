@@ -114,18 +114,20 @@ inline bool imageResolverWaitBudgetTest() {
     auto calls = std::make_shared<std::atomic_uint>();
     ImageResolver resolver([calls](HANDLE) {
         if (++*calls > 1) Sleep(300);
-        return std::wstring(L"c:\\apps\\direct.exe");
+        return std::wstring(L"C:\\APPS\\Direct.EXE");
     });
     const ImageResolver::Key warm{10, 1};
     auto cached = resolver.identifyPinned(warm, imageTestHandle());
     for (unsigned i = 0; i < 20 && cached.status == ImageResolver::Status::Pending; ++i) {
         Sleep(10); cached = resolver.identifyPinned(warm, imageTestHandle());
     }
-    if (cached.path.empty()) return false;
+    if (cached.path != L"c:\\apps\\direct.exe") return false;
     const auto start = std::chrono::steady_clock::now();
     for (unsigned i = 0; i < 20; ++i) resolver.identifyPinned({100 + i, 1}, imageTestHandle());
     const auto elapsed = std::chrono::steady_clock::now() - start;
-    return elapsed < std::chrono::milliseconds(400) &&
-           resolver.identifyPinned(warm, imageTestHandle()).path == cached.path;
+    if (elapsed >= std::chrono::milliseconds(400) ||
+        resolver.identifyPinned(warm, imageTestHandle()).path != cached.path) return false;
+    resolver.cancel();
+    return resolver.identifyPinned(warm, imageTestHandle()).status == ImageResolver::Status::Unavailable;
 }
 } // namespace wgps
